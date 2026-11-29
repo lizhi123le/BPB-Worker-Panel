@@ -825,7 +825,7 @@ async function updateWarpConfigs(request: Request, env: Env): Promise<Response> 
  * 缓存的是**解码后的字符串**（不是 Response / 不是字节）：
  *  - Response 不能复用（body 只能读一次）；
  *  - 字符串不可变：下游的占位符替换（如 withBgCacheBust 的 replaceAll）产生新字符串，
- *    缓存里的这一份不会被写坏，因此每请求连 TextDecoder 也省掉了。
+ *    缓存里的这一份不会被写坏，因此热路径上只剩一次 Map.get。
  * 内存成本：五个页面合计约 300KB/isolate（UTF-16，约为字节数的两倍），相对 128MB 上限可忽略。
  *
  * 只返回字符串：五个页面都要在服务端注入运行期占位符（例如下面的 withBgCacheBust 负责
@@ -839,7 +839,8 @@ async function decompressHtml(content: string): Promise<string> {
 
     const compressed = Uint8Array.from(atob(content), c => c.charCodeAt(0));
     const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'));
-    const html = new TextDecoder().decode(new Uint8Array(await new Response(stream).arrayBuffer()));
+    // Response.text() 内部就是「读完字节流 + UTF-8 解码」，不必自己 arrayBuffer → Uint8Array → TextDecoder
+    const html = await new Response(stream).text();
 
     HTML_TEXT_CACHE.set(content, html);
     return html;
