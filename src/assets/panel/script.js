@@ -31,13 +31,8 @@ const [
 const defaultHttpsPorts = __DEFAULT_HTTPS_PORTS__;
 const defaultHttpPorts = __DEFAULT_HTTP_PORTS__;
 
-// 背景 iframe：URL 池随机（带随机 query 绕过 5 分钟缓存，每次刷新换背景）
-(function initFallbackBg() {
-    const bg = document.getElementById('fallback-bg');
-    if (bg) {
-        bg.src = '/img?t=' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-    }
-})();
+// 背景 iframe 的 src 由服务端注入（handlers.ts 的 withBgCacheBust）：不要在这里改它，
+// 否则同一 iframe 会导航两次（首次若已绘制完成，用户就看到背景加载一遍后又重载一遍）。
 
 // 纯 UI 事件与网络无关：先注册，保证下面任何一个提前 return / 跳转都不会把它们跳过。
 // （它们原先写在 fetch 的 finally 里，失败路径上语义上是「顺便」注册的，很容易被后来的

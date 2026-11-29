@@ -135,12 +135,10 @@ export function configJsonResponse(data: unknown, status: HttpStatus = HttpStatu
 /**
  * HTML 页面响应的统一封装（面板 / 登录 / 密钥 / 代理 IP / 错误页共用）：
  * text/html + 安全响应头，避免每处重复展开同一份 headers。
+ * 页面一律以字符串交出（运行期占位符要先在服务端替换），因此不接受字节流。
  */
-export function htmlResponse(
-    body: string | ReadableStream<Uint8Array>,
-    status: HttpStatus = HttpStatus.OK
-): Response {
-    return new Response(body as BodyInit, {
+export function htmlResponse(body: string, status: HttpStatus = HttpStatus.OK): Response {
+    return new Response(body, {
         status,
         headers: { 'Content-Type': 'text/html; charset=utf-8', ...securityHeaders((globalThis as any)?.env) }
     });

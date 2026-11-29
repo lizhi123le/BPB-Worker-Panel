@@ -17,7 +17,8 @@
 </head>
 
 <body class="has-fallback">
-    <iframe id="fallback-bg" src="/img?t=1" title="fallback background" aria-hidden="true"></iframe>
+    <!-- 背景 iframe 的 src 由服务端每请求注入 cache-busting（handlers.ts 的 withBgCacheBust）；脚本不要改 src，否则同一 iframe 会导航两次 -->
+    <iframe id="fallback-bg" src="/img?t=__BG_BUST__" title="fallback background" aria-hidden="true"></iframe>
     <h1>
         <img class="icon" src="/favicon.ico" alt="BPB Logo"> BPB Panel
     </h1>

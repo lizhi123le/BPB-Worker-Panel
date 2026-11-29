@@ -1,13 +1,8 @@
 let uuid, password, uriPath;
 generateCredentials();
 
-// 背景 iframe：URL 池随机（带随机 query 绕过 5 分钟缓存，每次刷新换背景）
-(function initFallbackBg() {
-    const bg = document.getElementById('fallback-bg');
-    if (bg) {
-        bg.src = '/img?t=' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-    }
-})();
+// 背景 iframe 的 src 由服务端注入（handlers.ts 的 withBgCacheBust）：不要在这里改它，
+// 否则同一 iframe 会导航两次（表现为背景加载一遍后又重载一遍）。
 
 function generateUUID() {
     return crypto.randomUUID();

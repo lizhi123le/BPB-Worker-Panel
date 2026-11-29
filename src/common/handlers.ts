@@ -116,7 +116,7 @@ function redactSecrets(message: string): string {
 }
 
 export async function renderError(error: any): Promise<Response> {
-    const html = await decompressHtml(__ERROR_HTML_CONTENT__, true) as string;
+    const html = await decompressHtml(__ERROR_HTML_CONTENT__);
     // 消息一律 escapeHtml（防反射 XSS）。**可点击的出口不能写进 throw 的消息里**——那会被转义成裸标签，
     // 用户看到 <a href=...> 却点不动（原先就是这个问题）。改为按 error.cause 在这里追加，
     // 且只拼接可信来源：/secrets 是硬编码常量，tutorials 取自 dict 常量并做属性转义。
@@ -129,7 +129,7 @@ export async function renderError(error: any): Promise<Response> {
         if (site) action = ` <a href="${escapeHtml(site)}" target="_blank" rel="noopener">tutorials</a>`;
     }
     // 函数式替换：避免 String.replace 把消息里的 $&/$'/$` 当插值序列解释
-    const errorPage = html.replace('__ERROR_MESSAGE__', () => message + action);
+    const errorPage = withBgCacheBust(html.replace('__ERROR_MESSAGE__', () => message + action));
 
     // F16：此前一律返回 200，掩盖故障并让监控/缓存/重试语义全错。
     // 本仓库能走到这个兜底的异常只有两类：部署配置错误（缺 env / KV 未绑定 / UUID 非法）与上游连接失败，
@@ -138,7 +138,7 @@ export async function renderError(error: any): Promise<Response> {
 }
 
 async function renderProxyIPs() {
-    const html = await decompressHtml(__PROXY_IP_HTML_CONTENT__, false);
+    const html = withBgCacheBust(await decompressHtml(__PROXY_IP_HTML_CONTENT__));
     return htmlResponse(html);
 }
 
@@ -762,7 +762,7 @@ async function renderPanel(request: Request, env: Env): Promise<Response> {
         return Response.redirect(`${urlOrigin}/login`, 302);
     }
 
-    const html = await decompressHtml(__PANEL_HTML_CONTENT__, false);
+    const html = withBgCacheBust(await decompressHtml(__PANEL_HTML_CONTENT__));
     return htmlResponse(html);
 }
 
@@ -781,16 +781,17 @@ async function renderLogin(request: Request, env: Env): Promise<Response> {
     // 所以标记过期（打开页面的同时口令被别人设走）只会退化成一个 401，不会造成越权覆盖。
     // KV 未绑定时也按「尚未设置」渲染：本路径豁免了 initHttp 的 KV 校验（见 assertRequiredCredentials），
     // 页面照常给设置表单，提交后由 /login/set-password 明确回一句「先绑定 KV」（而不是崩溃成 HTML 错误页）。
-    // 取字符串形态（asString=true）而不是流：要往页面里替换 __AUTH_MODE__ 标记
+    // 往页面里替换 __AUTH_MODE__ 标记，再注入背景 cache-busting（都要在服务端改字符串）
     const isFirstRun = !isKvBound(env) || (await env.kv.get('pwd')) === null;
-    const html = (await decompressHtml(__LOGIN_HTML_CONTENT__, true) as string)
-        .replace('__AUTH_MODE__', isFirstRun ? 'setup' : 'login');
+    const html = withBgCacheBust(
+        (await decompressHtml(__LOGIN_HTML_CONTENT__)).replace('__AUTH_MODE__', isFirstRun ? 'setup' : 'login')
+    );
 
     return htmlResponse(html);
 }
 
 export async function renderSecrets(): Promise<Response> {
-    const html = await decompressHtml(__SECRETS_HTML_CONTENT__, false);
+    const html = withBgCacheBust(await decompressHtml(__SECRETS_HTML_CONTENT__));
     return htmlResponse(html);
 }
 
@@ -815,36 +816,55 @@ async function updateWarpConfigs(request: Request, env: Env): Promise<Response> 
 }
 
 /**
- * P-01：解压后的页面字节按内容缓存。
+ * P-01：解压后的页面按内容缓存（解码成字符串后缓存）。
  *
  * 五个页面 HTML 都是**构建期常量**（esbuild define 注入），isolate 生命周期内不会变，
- * 但原实现每次请求都做一遍 base64 解码 + gzip 解压：面板页 ~80KB → base64 ~110KB，
- * `/login` 还要把解压结果整体转成字符串。这是每请求固定的 CPU/GC 峰值，
- * 与本项目历史上多次「CPU 超限规律性复发」同源。
+ * 但原实现每次请求都做一遍 base64 解码 + gzip 解压：面板页 ~80KB → base64 ~110KB。
+ * 这是每请求固定的 CPU/GC 峰值，与本项目历史上多次「CPU 超限规律性复发」同源。
  *
- * 缓存的是**解压后的字节**（不是 Response / 不是字符串）：
+ * 缓存的是**解码后的字符串**（不是 Response / 不是字节）：
  *  - Response 不能复用（body 只能读一次）；
- *  - 字节可以被多次包成新的 Blob/Stream，互不影响。
- * 内存成本：五个页面合计约 150KB/isolate，相对 128MB 上限可忽略。
+ *  - 字符串不可变：下游的占位符替换（如 withBgCacheBust 的 replaceAll）产生新字符串，
+ *    缓存里的这一份不会被写坏，因此每请求连 TextDecoder 也省掉了。
+ * 内存成本：五个页面合计约 300KB/isolate（UTF-16，约为字节数的两倍），相对 128MB 上限可忽略。
+ *
+ * 只返回字符串：五个页面都要在服务端注入运行期占位符（例如下面的 withBgCacheBust 负责
+ * 背景 iframe 的 cache-busting），没有「原样转发字节流」的调用点了。
  */
-const HTML_BYTES_CACHE = new Map<string, Uint8Array>();
+const HTML_TEXT_CACHE = new Map<string, string>();
 
-async function decompressHtml(content: string, asString: boolean): Promise<string | ReadableStream<Uint8Array>> {
-    let bytes = HTML_BYTES_CACHE.get(content);
+async function decompressHtml(content: string): Promise<string> {
+    const cached = HTML_TEXT_CACHE.get(content);
+    if (cached !== undefined) return cached;
 
-    if (!bytes) {
-        const compressed = Uint8Array.from(atob(content), c => c.charCodeAt(0));
-        const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'));
-        bytes = new Uint8Array(await new Response(stream).arrayBuffer());
-        HTML_BYTES_CACHE.set(content, bytes);
-    }
+    const compressed = Uint8Array.from(atob(content), c => c.charCodeAt(0));
+    const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const html = new TextDecoder().decode(new Uint8Array(await new Response(stream).arrayBuffer()));
 
-    if (asString) {
-        return new TextDecoder().decode(bytes);
-    }
+    HTML_TEXT_CACHE.set(content, html);
+    return html;
+}
 
-    // 每次返回新流：同一份字节可以被重复消费
-    return new Blob([bytes as unknown as BlobPart]).stream();
+/**
+ * 背景 iframe（各页 `<iframe id="fallback-bg">`）的 cache-busting 值：**服务端每请求注入一次**。
+ *
+ * 为什么不在前端改 `src`（原实现：HTML 里先写死 `/img?t=1`，页面脚本再把 src 换成
+ * `/img?t=<ts>_<rand>`）：那等于同一个 iframe 导航两次 —— 第二次赋值会中止第一次导航并重新
+ * 加载壳页。脚本被阻塞时（head 里的 cdnjs / Google Fonts 样式表，以及 qrcode.min.js）首次
+ * 导航往往已经绘制完成，于是用户看到「背景加载一遍后又重载一遍」。现在 HTML 只发一个 URL，
+ * 脚本不碰 src，导航只有一次。
+ *
+ * 值形态与原前端实现保持一致（13 位毫秒时间戳 + `_` + 6 位 base36）：URL-safe，落在无引号
+ * 属性里也合法（htmlMinify 会去掉引号，见 scripts/build.js）。
+ *
+ * 四个页面脚本里原有的 `initFallbackBg` IIFE 已随此改动删除：要换随机 query 就在这里注入，
+ * 不要在脚本里改 src（那会重新引入第二次导航）。
+ */
+const BG_CACHE_BUST_TOKEN = '__BG_BUST__';
+
+function withBgCacheBust(html: string): string {
+    // 函数式替换：值里不会出现 `$`，但保持与文件内其它替换一致的写法，避免替换模式展开
+    return html.replaceAll(BG_CACHE_BUST_TOKEN, () => `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
 }
 
 /** S-07：DoH 中继的单次请求体上限（RFC 8484 的常规 DNS 报文远小于此；2KB 是报告给的界） */
