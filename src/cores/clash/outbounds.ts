@@ -1,7 +1,7 @@
 import { parseHostPort, isBareIPv4, isBareIPv6, getXPaddingIdentifier, resolveNodeTls, normalizeTransportPath, getChainExplicitEarlyData, earlyDataHeaderName, resolveChainEarlyData, type CleanProxyEntry, type NodeTlsCriterion } from '@utils';
 
 // XHTTP 的路径 / 填充约定与 raw URI、Xray JSON 共用同一份实现（单一来源，避免三端漂移）
-import { XP_MODE } from '@cores/xp';
+import { XP_MODE, buildXpReuseSettings } from '@cores/xp';
 
 import {
     BaseOutbound,
@@ -145,18 +145,26 @@ export function buildXpOutbound(
     const criterion = resolveNodeTls(address, port, false);
     const { header, key } = getXPaddingIdentifier(userID);
 
+    const xpOpts: XpOpts = {
+        "path": path,
+        "host": criterion.host,
+        "mode": XP_MODE,
+        "x-padding-obfs-mode": true,
+        "x-padding-method": "tokenish",
+        "x-padding-placement": "queryInHeader",
+        "x-padding-header": header,
+        "x-padding-key": key
+    };
+
+    // 连接复用（XMUX）：mihomo 的键名是 xhttp-opts.reuse-settings，值类型也与 Xray 的 extra.xmux
+    // 不同（Range 字段是字符串）—— 映射逻辑收在 @cores/xp，避免三端各写一份。
+    // 未开启时本对象与改动前逐字一致（不出现该键）。
+    const reuseSettings = buildXpReuseSettings();
+    if (reuseSettings) xpOpts["reuse-settings"] = reuseSettings;
+
     return buildOutbound<VlessOutbound>(remark, _VL_, address, port, enableIPv6, enableTFO, buildNodeTls(_VL_, criterion), {
         "network": "xhttp",
-        "xhttp-opts": {
-            "path": path,
-            "host": criterion.host,
-            "mode": XP_MODE,
-            "x-padding-obfs-mode": true,
-            "x-padding-method": "tokenish",
-            "x-padding-placement": "queryInHeader",
-            "x-padding-header": header,
-            "x-padding-key": key
-        } satisfies XpOpts
+        "xhttp-opts": xpOpts
     }, {
         "uuid": userID,
         "packet-encoding": ""

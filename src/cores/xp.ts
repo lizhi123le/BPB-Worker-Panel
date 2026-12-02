@@ -37,7 +37,136 @@ export function buildXpNodePath(randomPath: boolean, usedPaths?: Set<string>): s
 }
 
 /**
- * xPadding 伪装参数（XHTTP 抗指纹填充的约定对象）。
+ * XMUX 单值：数字，或 `from-to` 范围串（内核每次在上限内随机取值）。
+ * 两侧必须是数字且 from ≤ to —— 这个对象会被原样写进订阅，写错等于让客户端内核解析失败。
+ */
+type XpXmuxValue = number | string;
+
+/**
+ * XMUX（XHTTP 的 H2 / H3 连接复用）参数。
+ *
+ * 六个键名取自 Xray 官方 XHTTPObject 的 `extra.xmux`（camelCase），**不能改名**：
+ * raw URI 的 `extra` 参数与 Xray JSON 的 `xhttpSettings.extra.xmux` 都按这份键名下发。
+ */
+type XpXmux = Record<string, XpXmuxValue>;
+
+/**
+ * 出厂预设：**照搬 cmliu/edgetunnel 的那一组**，按业主指定把 `maxConnections` 下调为 3。
+ *
+ * 形态（改值前务必读懂，这组不是 Xray 官方默认的形状）：
+ *   - `maxConnections: 3` + `maxConcurrency: 0`：前 3 个代理连接各开一条 H2 连接，之后在这 3 条上
+ *     随机复用。内核里这两项互斥，`0` 即「该项不生效」，所以并发数不再触发新连接。
+ *   - `cMaxReuseTimes: 0` / `hMaxRequestTimes: 0`：不复用次数上限（连接可被无限复用）。
+ *   - `hMaxReusableSecs: 3600`：**唯一在生效**的轮换条件 —— 每条底层连接满 1 小时后换新。
+ *   - `hKeepAlivePeriod: 0`：交给客户端默认（Chrome H2 45 秒）。
+ *
+ * 与该组相伴的两个已知取舍（业主已知并保留，不是笔误）：
+ *   ① 只押 3 条底层连接：其中一条被边缘/中间盒回收时，挂在它上面的所有代理连接会一起断；
+ *   ② `3600` 是**定值**而非范围，各客户端的换连接时刻会同步（官方默认用
+ *      `hMaxRequestTimes: "600-900"` + `hMaxReusableSecs: "1800-3000"` 的范围随机来错峰）。
+ * 想回到官方形状只需用 env 覆盖（值覆盖预设，不需要改代码）：
+ *   `XP_XMUX=maxConnections=0,maxConcurrency=16-32,hMaxRequestTimes=600-900,hMaxReusableSecs=1800-3000`
+ *
+ * 为什么六项必须写全：官方 WARNING —— 任意一项填值后，其余项**不再取内核默认值**。
+ * 只写一两项会把其它项变成 0（= 不限制），那比「不写」更危险。
+ */
+const XP_XMUX_PRESET: XpXmux = {
+    maxConcurrency: 0,
+    maxConnections: 3,
+    cMaxReuseTimes: 0,
+    hMaxRequestTimes: 0,
+    hMaxReusableSecs: 3600,
+    hKeepAlivePeriod: 0
+};
+
+/** 解析单个值：纯数字 → number；`a-b`（a ≤ b）→ 原样字符串范围；其它 → null（非法） */
+function parseXmuxValue(raw: string): XpXmuxValue | null {
+    const m = /^(\d{1,7})(?:-(\d{1,7}))?$/.exec(raw.trim());
+    if (!m) return null;
+    const from = Number(m[1]);
+    if (m[2] === undefined) return from;
+    const to = Number(m[2]);
+    return to < from ? null : `${from}-${to}`;
+}
+
+/**
+ * `XP_XMUX` 的解析结果缓存，按**原始 env 串**做键。
+ *
+ * 为什么需要：订阅生成按节点逐个调用 `buildXpExtra`，一份 50 节点的订阅就是 50 次解析 ——
+ * 更糟的是「非法项」告警会按节点刷屏（50 行同一条 warn），排障时反而找不到重点。
+ * env 在同一 isolate 内几乎不变（改了也会因为 raw 串变了而重新解析），命中率接近 100%。
+ */
+let xmuxCache: { raw: string; value: XpXmux | undefined } | null = null;
+
+/**
+ * 从 env `XP_XMUX` 读连接复用（XMUX）配置。返回 undefined = 不下发（订阅里不出现 xmux）。
+ *
+ * 取值（顺序即判据）：
+ *   - **未设 / 空串 → 出厂预设（默认启用，按业主指定）**；
+ *   - `0` / `off` / `false` / `no` → 关闭（输出与引入本功能前逐字一致）；
+ *   - `1` / `on` / `true` / `yes` / `default` → 出厂预设（与「未设」等价，保留只为显式化）；
+ *   - `键=值,键=值` → 在预设上**覆盖**指定项（键名用 Xray 的 camelCase，值可写 `16-32` 范围）；
+ *   - 任一项键名未知或值非法 → **整条关掉并告警**（fail-closed：宁可不下发，
+ *     也不能因为一个拼写错误就静默下发一份用户以为改过的配置）。
+ *
+ * 互斥的那一对怎么覆盖（语义见上面预设的形态说明，这里只给写法）：
+ * 想封顶连接数 → `maxConnections=1-2,maxConcurrency=0`；
+ * 想按并发数自动开新连接 → `maxConcurrency=16-32,maxConnections=0`。
+ */
+function buildXpXmux(): XpXmux | undefined {
+    const raw = (globalThis as any).env?.XP_XMUX;
+    const text = raw === undefined || raw === null ? '' : String(raw).trim();
+    if (xmuxCache && xmuxCache.raw === text) return xmuxCache.value;
+
+    const value = parseXmuxEnv(text);
+    xmuxCache = { raw: text, value };
+    return value;
+}
+
+/** `XP_XMUX` 的实际解析（无缓存；缓存与告警去重都在 buildXpXmux 里统一做） */
+function parseXmuxEnv(text: string): XpXmux | undefined {
+    // 显式关闭优先：`0` / `off` 等一律不下发
+    if (/^(0|off|false|no)$/i.test(text)) return undefined;
+    // 未设（空串）/ 显式开启 / 预设名 → 出厂预设
+    if (!text || /^(1|on|true|yes|default)$/i.test(text)) return { ...XP_XMUX_PRESET };
+
+    const result: XpXmux = { ...XP_XMUX_PRESET };
+    for (const pair of text.split(',')) {
+        const eq = pair.indexOf('=');
+        const key = eq < 0 ? '' : pair.slice(0, eq).trim();
+        const value = eq < 0 ? null : parseXmuxValue(pair.slice(eq + 1));
+        if (!key || !(key in result) || value === null) {
+            console.warn(`[xp] XP_XMUX 含非法项「${pair.trim()}」，已关闭连接复用`);
+            return undefined;
+        }
+        result[key] = value;
+    }
+    return result;
+}
+
+/**
+ * mihomo 的等价参数：`xhttp-opts.reuse-settings`（v1.19.23 起，注释里写明 aka XMUX）。
+ *
+ * 三处差异必须逐字对上，否则 mihomo 会**静默**退回自己的默认值：
+ *   - 键名是 kebab-case（maxConcurrency → max-concurrency）；
+ *   - Range 类字段（前五项）在 mihomo 里是 **string** 类型 → 统一 String()；
+ *   - h-keep-alive-period 是 int，保持数字。
+ */
+export function buildXpReuseSettings(): Record<string, string | number> | undefined {
+    const xmux = buildXpXmux();
+    if (!xmux) return undefined;
+    const out: Record<string, string | number> = {};
+    for (const key of Object.keys(xmux)) {
+        const kebab = key === 'hKeepAlivePeriod'
+            ? 'h-keep-alive-period'
+            : key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+        out[kebab] = key === 'hKeepAlivePeriod' ? xmux[key] : String(xmux[key]);
+    }
+    return out;
+}
+
+/**
+ * xPadding 伪装参数（XHTTP 抗指纹填充的约定对象）+ 可选的 XMUX 连接复用。
  *
  * 单一来源：raw URI 的 `extra` 参数与 xray JSON 的 `streamSettings.xhttpSettings.extra`
  * 必须逐字一致，否则同一份订阅在两类客户端上会填出不同的头名 / 键名，特征反而更显眼；
@@ -45,17 +174,14 @@ export function buildXpNodePath(randomPath: boolean, usedPaths?: Set<string>): s
  *
  * 头名 / 键名不写死、按 UUID 派生：固定字符串是最容易被指纹化的常量，
  * 而派生规则两端共享，既做到每个部署不同，又不引入额外配置项。
+ *
+ * `withXmux` 只在 xhttp 节点上为 true：VLESS 的 **WS** 节点也带同一份 padding extra，
+ * 但 ws 没有 H2/H3 复用语义，把 xmux 写进 ws 链接只会被内核忽略（甚至让严格客户端解析失败）。
  */
-export function buildXpExtra(userID: string): {
-    xPaddingObfsMode: true;
-    xPaddingMethod: 'tokenish';
-    xPaddingPlacement: 'queryInHeader';
-    xPaddingHeader: string;
-    xPaddingKey: string;
-} {
+export function buildXpExtra(userID: string, withXmux = false): Record<string, unknown> {
     const { header, key } = getXPaddingIdentifier(userID);
 
-    return {
+    const extra: Record<string, unknown> = {
         xPaddingObfsMode: true,
         xPaddingMethod: 'tokenish',
         // 填充放在「请求头里的 query 串」：伪装成一条普通的 GET/POST 查询参数，
@@ -64,4 +190,10 @@ export function buildXpExtra(userID: string): {
         xPaddingHeader: header,
         xPaddingKey: key
     };
+
+    // 连接复用按 env 开关附加：未开启时这个对象的键序与改动前逐字一致（含 JSON.stringify 的产物）
+    const xmux = withXmux ? buildXpXmux() : undefined;
+    if (xmux) extra.xmux = xmux;
+
+    return extra;
 }

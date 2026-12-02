@@ -195,6 +195,10 @@ export async function getSbCustomConfig(isFragment: boolean): Promise<Response> 
     // - 不进 urlTestTags（proxyTags），即不参与「最佳延迟」urltest：两种传输混进同一个延迟采样组
     //   会改变既有 WS 节点组的切换行为；但会进 ✅ Selector 与 ACL 模板分组，否则 ACL 接管后不可选；
     // - 分片订阅（isFragment=true）不生成。
+    // - **不写连接复用（XMUX）**：sing-box 既没有 xhttp transport，也没有 `reuse-settings` 概念
+    //   （它的 ws 传输是一条连接一次 upgrade，没有 H2/H3 多路复用开关）。env `XP_XMUX` 因此
+    //   只影响 raw URI / Xray JSON / mihomo 三份输出 —— 这不是遗漏，是这个内核没有对应语义，
+    //   硬塞一个未知字段只会让整份配置报错。
     // R-08：枚举逻辑统一走 @utils#enumerateXpNodes，本端只负责渲染成 sing-box 出站。
     if (xpConfigs === true && !isFragment) {
         for (const plan of enumerateXpNodes({

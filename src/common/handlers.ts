@@ -1065,7 +1065,8 @@ export async function getURLConfigs() {
             // 对齐 cfnew 52143dccb：xPadding 抗指纹 —— 订阅链接带 extra 约定。
             // 对象内容由 @cores/xp 统一维护：raw URI 与 xray JSON 的 extra 必须逐字一致，
             // 否则同一份订阅里两种客户端的填充头名/键名会漂移。
-            config.searchParams.append('extra', JSON.stringify(buildXpExtra(userID)));
+            // 第二个参数 = 是否附加 XMUX（env XP_XMUX）：只有 xhttp 节点才有 H2/H3 复用语义
+            config.searchParams.append('extra', JSON.stringify(buildXpExtra(userID, isXp)));
         } else {
             config.username = TrPass;
         }

@@ -26,14 +26,31 @@ const UPSTREAM_HANDSHAKE_TIMEOUT = 8000;
 const RACE_DIAL_CONCURRENCY = 3; // 并发拨号数量，参考 cfnew
 const RACE_DIAL_MAX_BATCHES = 5; // 最大重试批次
 /**
- * 每连接从缓存池抽取参与可达性探测的候选数（抽取在探测前、按黑名单过滤后进行）。
- * 探测本身由 filterReachableEntries 按 3 条**滚动窗口**限流（见 utils 的 PROBE_CONCURRENCY），
- * 而**整批耗时默认封顶 369ms**（env `PROBE_PHASE_BUDGET_MS` 可覆盖，可调 50~3000ms；预算内没轮到的候选按 unknown 处理：
- * 不记退避、照常拨号）—— 所以这个数不是并发连接数，也不是延迟上界，只是「一次能考几个候选」。
- * 同时必须满足 RACE_PROBE_COUNT ≤ RACE_DIAL_MAX_BATCHES × RACE_DIAL_CONCURRENCY
- * （6 ≤ 15）：一旦抽取数超过批次窗口，尾部候选永远排不进批次（结构性饥饿，白抽 + 白探测）。
+ * 每连接从缓存池抽取参与可达性探测的候选数**默认值**（env `PROBE_RACE_COUNT` 可覆盖，见 raceProbeCount）。
+ * 它不是并发连接数、也不是延迟上界，只是「一次能考几个候选」：探测由滚动窗口（`PROBE_CONCURRENCY`=3）
+ * 限流，整批耗时由 `PROBE_PHASE_BUDGET_MS`（默认值见 utils 的 `PROBE_PHASE_BUDGET_DEFAULT_MS`）封顶 —— 上界与钳制理由见 raceProbeCount。
  */
-const RACE_PROBE_COUNT = 6;
+const RACE_PROBE_COUNT_DEFAULT = 6;
+
+/**
+ * 生效的抽取条数：env `PROBE_RACE_COUNT`（默认 6，钳到 1 ~ 15）。
+ *
+ * **这是「一条代理连接最多要拨几次号」最直接的旋钮**：抽 N 条候选 → 探测最多 N 次 connect
+ * （滚动窗口 3 限流）→ 竞速批次最多 N 次 connect。调小 = 子请求/CPU 更省（1 = 每连接只碰 1 个候选），
+ * 调大 = 坏候选多时更稳（但每条连接的开销线性上涨）。
+ *
+ * 上界取 RACE_DIAL_MAX_BATCHES × RACE_DIAL_CONCURRENCY = 15：超过批次窗口的候选永远排不进拨号批次，
+ * 只会白抽 + 白探测，所以钳住而不是放过；下界取 1：抽 0 条会让探测阶段空转（probeEntries 为空）。
+ * 非数字 / 负数 / 显式 0 一律回退默认（envNumber 的既有语义：设错了不能静默变成「全关」）。
+ *
+ * 注意：只作用于**反代池**路径（CF 目标的常见路径）。直连竞速路径（connectWithDirectRaceDial）
+ * 的窗口是 RACE_DIAL_MAX_BATCHES × DIRECT_RACE_CONCURRENCY，语义是「批次」而不是「抽取」，
+ * 不跟这个旋钮联动 —— 混在一起会让两条路径的拨号上界变得不可推理。
+ */
+function raceProbeCount(): number {
+    const n = Math.round(envNumber('PROBE_RACE_COUNT', RACE_PROBE_COUNT_DEFAULT));
+    return Math.min(RACE_DIAL_MAX_BATCHES * RACE_DIAL_CONCURRENCY, Math.max(1, n));
+}
 
 // IP:port 黑名单：连续失败计数 + 指数退避冷却（对齐 edgetunnel 节点黑名单 250-253）
 const IP_BLACKLIST_TTL = 30 * 1000;          // 基础冷却 30 秒
@@ -156,7 +173,7 @@ async function connectWithRaceDial(
     // 3. 解析 IP 池（对齐 edgetunnel 解析地址端口 9895-10016）：
     //    逐项分流——IP 字面量直接入池（不 DoH），域名走 DoH 双源解析；
     //    整体排序 + LCG 确定性洗牌 + 带缓存的**全量**入池（解析出多少就存多少，不截断）；
-    //    「按黑名单过滤后随机抽 RACE_PROBE_COUNT 条去探测/竞速」在下方第 4/5 步做
+    //    「按黑名单过滤后随机抽 PROBE_RACE_COUNT 条去探测/竞速」在下方第 4/5 步做
     //    每项携带自身端口（显式端口 / .tpN 端口），无端口条目回退 targetPort（保持既有语义）
     // 诊断行**故意降到 debug**：原先无条件打印且文本恒为 `resolving proxy pool via DoH...`，
     // 于是「L1/L2 缓存命中」与「纯 IP 池（官方直连池根本不发 DoH）」都会被读成解析很频繁。
@@ -178,13 +195,14 @@ async function connectWithRaceDial(
     const blacklistBypass = usableEntries.length === 0;
     const drawSource = blacklistBypass ? poolEntries : usableEntries;
 
+    // 抽取条数：env `PROBE_RACE_COUNT`（默认 6，钳 1~15；见 raceProbeCount 的注释）。
     // 抽取：池内（本次可用的）全部候选都有机会被用到，不再由解析期的 slice(0,8) 把其余候选
     // 结构性丢弃、锁死 10 分钟。反代池与官方池同一套（理由见函数头对 skipProbe 的说明）。
-    const probeEntries = shuffleTake(drawSource, RACE_PROBE_COUNT);
+    const probeEntries = shuffleTake(drawSource, raceProbeCount());
 
     log(`got ${poolEntries.length} IPs for proxy ${proxyAddr}, drawing ${probeEntries.length} (${poolEntries.length - drawSource.length} in backoff), probing reachability...`);
 
-    // 5. 探测（总预算默认 369ms，env `PROBE_PHASE_BUDGET_MS` 可调 50~3000ms）+ **探测即预连接**：
+    // 5. 探测（总预算默认值见 utils 的 `PROBE_PHASE_BUDGET_DEFAULT_MS`，env `PROBE_PHASE_BUDGET_MS` 可调 50~3000ms）+ **探测即预连接**：
     //    第一条被测通的候选，它那条**已经建立的 socket** 直接接管成数据连接，立刻写首包返回。
     //    为什么不「等整批探测跑完再拨」：那段等待整段落在首包之前，而探测只是筛选、不是裁决 ——
     //    只要有一条候选已被证明可达，就没有理由为「等最慢那条的结论」按住首包。
@@ -1462,11 +1480,11 @@ const WS_SESSION_MAX_MB_DEFAULT = 900;
  * 下行速率上限的默认值（字节/秒）：**默认开启**，具体取值见下方 WS_DOWNLINK_BPS_DEFAULT。
  * 依据见 downlinkByteRate 的注释（平台没有发送侧背压）。
  *
- * 默认值对 4K（25~50Mbps）有数倍余量，正常播放不会咬到它；它的作用是**兜底**：
+ * 默认值对 4K（25~50Mbps）仍有 2 倍以上余量，正常播放不会咬到它；它的作用是**兜底**：
  * 一旦客户端链路远低于这个值，无界排队就会被压成稳定速率，而不是一直涨到 isolate 被打死。
- * 链路更快（>160Mbps）的部署在跑大文件下载时会被这个上限压住，需要时上调或设 `0` 关闭。
+ * 链路更快（>120Mbps）的部署在跑大文件下载时会被这个上限压住，需要时上调或设 `0` 关闭。
  *
- * ⚠️ 现默认 20MiB/s = 20971520 B/s（按业主指定）。**这是本仓有过实机结论的一个值，务必读懂再改**：
+ * ⚠️ 现默认 15MiB/s = 15728640 B/s（按业主指定）。**这是本仓有过实机结论的一个值，务必读懂再改**：
  * `docs/analysis/worker-internal-error-1101-2026-11-15.md` §9/§9.3 记录，20MB/s 曾经让
  * 「令牌永远够用 → 节流从不等待 → isolate 发送队列无界堆积」，被平台以
  * `internal error; reference = …` 收口；降到 10MB/s 后同类报错在 10 分钟内明显减少。
@@ -1477,7 +1495,7 @@ const WS_SESSION_MAX_MB_DEFAULT = 900;
  *
  * ⚠️ 它是**全量下行**的上限，不分协议。
  */
-const WS_DOWNLINK_BPS_DEFAULT = 20 * 1024 * 1024;
+const WS_DOWNLINK_BPS_DEFAULT = 15 * 1024 * 1024;
 
 function sessionByteBudget(): number {
     return Math.floor(envNumber('WS_SESSION_MAX_MB', WS_SESSION_MAX_MB_DEFAULT, true) * 1024 * 1024);

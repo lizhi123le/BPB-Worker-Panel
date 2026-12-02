@@ -101,6 +101,11 @@ export interface XpOpts {
     "x-padding-placement"?: string;
     "x-padding-header"?: string;
     "x-padding-key"?: string;
+    /**
+     * mihomo v1.19.23+：Xray `extra.xmux` 的等价块（源码注释写明 aka XMUX）。
+     * 五个 Range 字段在 mihomo 里是 **string**（如 "16-32"），h-keep-alive-period 是 int。
+     */
+    "reuse-settings"?: Record<string, string | number>;
 }
 
 export interface HttpOpts {

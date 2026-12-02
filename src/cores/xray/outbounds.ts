@@ -213,8 +213,9 @@ export function buildXpOutbound(
             host,
             path,
             mode: XP_MODE,
-            // 与 raw URI 的 extra 参数同源，保证两类客户端的填充头名 / 键名逐字一致
-            extra: buildXpExtra(userID)
+            // 与 raw URI 的 extra 参数同源，保证两类客户端的填充头名 / 键名逐字一致；
+            // 第二个参数 = 是否附加 XMUX（env XP_XMUX），两个入参都必须与 raw URI 侧一致
+            extra: buildXpExtra(userID, true)
         } satisfies XpSettings,
         security: isTLS ? "tls" : "none",
         tlsSettings,

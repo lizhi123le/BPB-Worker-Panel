@@ -35,14 +35,14 @@ import {
  *  - Content-Type 用 application/octet-stream，不用参考压缩版里的 application/grpc（历史值）。
  */
 
-/** 并发上限默认值：与参考实现一致。超出直接 429，避免单个 isolate 被大量长连接抽干 */
-const XP_MAX_CONNECTIONS_DEFAULT = 32;
+/** 并发上限默认值：按业主指定取 64（参考实现是 32）。超出直接 429，避免单个 isolate 被大量长连接抽干 */
+const XP_MAX_CONNECTIONS_DEFAULT = 64;
 /** 首包（VLESS 头）安全上限：合法头最长约 1+16+1+255+1+2+1+255 ≈ 532 字节，8KB 只用来兜畸形/恶意包 */
 const XP_HEADER_LIMIT = 8 * 1024;
-/** 首包到达超时：客户端只建连接不发头时，不能让配额被无限占用（DoSing 本 isolate 的并发槽位，默认 32） */
+/** 首包到达超时：客户端只建连接不发头时，不能让配额被无限占用（DoSing 本 isolate 的并发槽位，默认 64） */
 const XP_HEADER_TIMEOUT_MS = 30_000;
 /**
- * 空闲超时默认值（秒）：两个方向都无数据即主动断开（参考实现是 30s，本仓按业主指定取 52s）。
+ * 空闲超时默认值（秒）：两个方向都无数据即主动断开（按业主指定取 52s；参考实现是 30s）。
  * env `XP_IDLE_TIMEOUT_S` 可覆盖，**显式 0 = 关闭空闲断流**（长暂停/长缓冲的播放器需要）。
  */
 const XP_IDLE_TIMEOUT_S_DEFAULT = 52;
@@ -55,10 +55,11 @@ const XP_MAX_QUEUED_MB_DEFAULT = 8;
 /**
  * 积压容忍窗口默认值（秒）：**先限速、后断流**。
  * 下行已经过 WS 侧同一个令牌桶（WS_DOWNLINK_BPS）限速，所以"客户端比上限慢"时队列仍会涨。
- * 旧行为是一越过上限立刻 terminate（短时抖动也断）；现在要求**持续超限**超过这个窗口才断，
- * 短暂尖峰（seek、切集、GC 抖动）能被吸收。env `XP_QUEUE_GRACE_S` 覆盖，0 = 立即断（旧行为）。
+ * 旧行为是一越过上限立刻 terminate（短时抖动也断）；现在要求**持续超限**超过这个窗口才断。
+ * 按业主指定取 2s（只吸收同一秒级别的抖动，不做长窗口容忍 —— 实测 12s 效果不佳）。
+ * env `XP_QUEUE_GRACE_S` 覆盖，0 = 立即断（旧行为）。
  */
-const XP_QUEUE_GRACE_S_DEFAULT = 12;
+const XP_QUEUE_GRACE_S_DEFAULT = 2;
 /** 下行流的排队策略上限：desiredSize 按字节计，send() 用它判断积压 */
 const XP_STREAM_HIGH_WATER = 64 * 1024;
 
