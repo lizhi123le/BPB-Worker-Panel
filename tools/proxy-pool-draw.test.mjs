@@ -13,7 +13,7 @@
  * 覆盖：
  *   1. 解析出的候选**全部**入池：日志 `got 14 IPs`（改动前解析期 slice(0,8) 只留 8 条、
  *      其余 6 条连探测机会都没有，且这份残缺池被冻结 10 分钟）
- *   2. 每连接最多抽 RACE_PROBE_COUNT=6 条参与可达性探测
+ *   2. 每连接最多抽 PROBE_RACE_COUNT 条参与可达性探测（默认 6，env 可调 1~15，见阶段 J）
  *   3. 探测按 **3 条滚动窗口**限流：事件序列里开头连续 start 的次数必须是 3
  *      （不是 6 —— 一次性全发会把峰值顶到运行时「单请求并发出站连接」配额的边界上，
  *      改动前 8 条时超出的候选是被直接拒绝的：那种假失败会被当成「候选不通」记进黑名单，
@@ -31,7 +31,7 @@
  *  10. 探测即预连接：第一条候选一被测通，它那条**已建好的 socket** 直接接管成数据连接，首包在
  *      「等整批探测收口」之前就发出去 —— 日志是 `race dial winner (probe socket` 且没有
  *      `race dialing batch`；接管**不新开连接**（connect 次数 = 探测条数，峰值仍 ≤ 3）
- *  11. 探测总预算的 env 覆盖与钳制（`PROBE_PHASE_BUDGET_MS`）：默认 369ms、可调区间 50~3000ms。
+ *  11. 探测总预算的 env 覆盖与钳制（`PROBE_PHASE_BUDGET_MS`）：默认 666ms、可调区间 50~3000ms。
  *      过小值（10）钳到下限 50ms 并告警 —— 此时慢候选（首连 1.4s）第一波全部探测超时判死、
  *      没有可接管对象，必须退回批次循环仍能连通（预算用尽/跳过的候选按 unknown 处理：不记退避、
  *      仍照常拨号）；过大值（99999）反向钳到上限 3000ms 并告警，预算足时恢复「探测即预连接」。
@@ -377,7 +377,7 @@ for (let i = 0; i < 30; i++) {
 check('解析出的候选全部入池（日志 got 14，而不是被 slice(0,8) 砍成 8）',
     firstConnection?.poolSize === POOL.length,
     `poolSize=${firstConnection?.poolSize} log=${firstConnection?.drawLog}`);
-check('每连接抽取条数 ≤ 6（= RACE_PROBE_COUNT）',
+check('每连接抽取条数 ≤ 6（默认 PROBE_RACE_COUNT=6；可在阶段 J 用 env 调整）',
     maxDrawn > 0 && maxDrawn <= 6,
     `maxDrawn=${maxDrawn}`);
 check('每连接抽取条数 = 6（可用候选充足时填满槽位）',
@@ -578,7 +578,7 @@ check('默认模式 + CF 目标：连接成功返回 101',
 //        （第一波探测 3 条，其中 1 条成为数据连接），而不是「3 探测 + 1 抢跑拨号」的 4。
 //    ⚠️ 这一阶段不再依赖预算：拦住第二波的是「已接管」，不是剩余预算（旧注释写错过一次）。
 //       预算本身由阶段 I 用 env 单独钉。
-//    ⚠️ 但预算要先给足：默认 369ms **短于**这里的 SLOW_MS（1.4s），慢候选会在默认档被判死。
+//    ⚠️ 但预算要先给足：默认 666ms **短于**这里的 SLOW_MS（1.4s），慢候选会在默认档被判死。
 //       本阶段考的是「接管」路径，所以显式用上限边界值 3000ms（顺带钉「区间内的边界值不钳制、
 //       不打告警」）。
 out(`— 阶段 H：${SLOW_POOL.length} 条慢候选（首连 ${SLOW_MS}ms）→ 探测即预连接（约 +1.6s）—`);
@@ -643,6 +643,38 @@ check('预算 env：过大值被钳到上限 3000ms 并打一条告警',
 check('预算 env：钳回上限后仍在探测并连通（上限钳制没把探测关掉）',
     oversized.probed.size > 0 && oversized.status === 101,
     `probed=${[...oversized.probed].join(',')} status=${oversized.status}`);
+
+// ── 阶段 J：抽取条数 env（`PROBE_RACE_COUNT`，默认 6，钳 1~15）──
+//    这是「一条代理连接要拨几次号」的直接旋钮：抽 N 条 → 探测最多 N 次 connect + 竞速最多 N 次。
+//    J-1 设 1：日志必须显示只抽 1 条、最多只探 1 条，且仍能连通（不是把拨号整个关掉）；
+//    J-2 设 999：钳到批次窗口 15，但池只有 14 条 → 抽 14（钳制不得越界抽取，也不许静默失败）。
+out('— 阶段 J-1：PROBE_RACE_COUNT=1 → 只抽 1 条候选（最少拨号）—');
+env.PROBE_RACE_COUNT = '1';
+const singleDraw = await runConnection('?qj=only', TARGET, CONN_WAIT_MS);
+/** 从 `got N IPs ..., drawing M (K in backoff)` 里取实际抽取条数（M 会被黑名单退避与池大小削减）。 */
+const drawnOf = (run) => {
+    const line = run.logs.find((l) => l.includes('drawing '));
+    const m = line && /drawing (\d+) /.exec(line);
+    return m ? Number(m[1]) : null;
+};
+check('抽取条数 env：=1 时日志显示只抽 1 条',
+    drawnOf(singleDraw) === 1,
+    `drawn=${drawnOf(singleDraw)} logs=${singleDraw.logs.filter((l) => l.includes('drawing')).join(' | ')}`);
+check('抽取条数 env：=1 时最多只探 1 条候选',
+    singleDraw.probed.size <= 1, `probed=${[...singleDraw.probed].join(',')}`);
+check('抽取条数 env：=1 时仍能连通（不是把拨号关掉）',
+    singleDraw.status === 101, `status=${singleDraw.status}`);
+
+// 注意：抽取数会被「退避中的黑名单候选」与池大小削减，所以这里不钉死到 14，
+// 只钉「确实被 env 抬高于默认 6，且不超过批次窗口 15」—— 这才是钳制契约本身。
+out(`— 阶段 J-2：PROBE_RACE_COUNT=999（超上限）→ 钳到 15（池 ${POOL.length} 条，扣除退避后仍 > 默认 6）—`);
+env.PROBE_RACE_COUNT = '999';
+const clampedDraw = await runConnection('?qj=only', TARGET, CONN_WAIT_MS);
+delete env.PROBE_RACE_COUNT;
+check('抽取条数 env：超上限按批次窗口钳制（> 默认 6 且 ≤ 15，不越界）',
+    drawnOf(clampedDraw) !== null && drawnOf(clampedDraw) > 6 && drawnOf(clampedDraw) <= 15,
+    `drawn=${drawnOf(clampedDraw)} logs=${clampedDraw.logs.filter((l) => l.includes('drawing')).join(' | ')}`);
+check('抽取条数 env：钳制后仍连通', clampedDraw.status === 101, `status=${clampedDraw.status}`);
 
 // ── 并发总账（整场，含慢候选阶段）──
 //    这条是「探测窗口限流」的兜底：任何一条路径退回到「一次性全发」（大池 6 条、v6 池 6 条），

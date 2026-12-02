@@ -23,6 +23,7 @@
  *   6. POST /login/authenticate：开关打开也不被 XHTTP 吞掉（面板路由不变）；
  *   7. cmd=2/port=53（UDP DNS）：被识别并拨号；
  *   8. env 旋钮：XP_MAX_CONNECTIONS / XP_IDLE_TIMEOUT_S 的生效值与日志口径。
+ *      （曾有一版「撞上限时淘汰最久无活动连接」的机制，已按业主决定撤销：上限只回 429。）
  *
  * 前提：先构建过（npm run build，或快速版 NODE_ENV=mangle node scripts/build.js），
  * 本测试直接加载 .build/worker.reference.js（混淆前产物，行为等价且可读）。
@@ -247,21 +248,15 @@ globalThis.connect = () => ({
 });
 logs.length = 0;
 const knobEnv = envFor(true, { XP_MAX_CONNECTIONS: '1', XP_IDLE_TIMEOUT_S: '1' });
-// 关键：request body 必须**永不结束**。给一次性 body 时上行泵读完即 done → finally 里 terminate()，
-// 名额会被立刻释放（第二版就是这么错的：第二条请求拿到了 200 而不是 429）。
-const heldBody = new ReadableStream({
-    start(controller) { controller.enqueue(vlessPacket()); /* 不 close：模拟真实隧道的常驻 POST body */ }
-});
-const heldResponse = await handler.fetch(
-    new Request(`${ORIGIN}/`, {
-        method: 'POST',
-        headers: { Host: 'panel.example.com' },
-        body: heldBody,
-        duplex: 'half'
-    }),
-    knobEnv,
-    ctx
-);
+// 关键：request body 必须**永不 close**。给一次性 body 时上行泵读完即 done → finally 里 terminate()，
+// 名额会被立刻释放（当年就是这么错的：第二条请求拿到了 200 而不是 429）。
+// 下行侧由上面的 connect 桩保证「拨号成功但永不产出」，所以连接会一直 active。
+const heldResponse = await handler.fetch(new Request(`${ORIGIN}/`, {
+    method: 'POST',
+    headers: { Host: 'panel.example.com' },
+    body: new ReadableStream({ start(controller) { controller.enqueue(vlessPacket()); } }),
+    duplex: 'half'
+}), knobEnv, ctx);
 check('env：挂住的连接已接管（返回 200 流式响应）', heldResponse.status === 200, `status=${heldResponse.status}`);
 const second = await handler.fetch(
     new Request(`${ORIGIN}/`, { method: 'POST', headers: { Host: 'panel.example.com' }, body: vlessPacket() }),
@@ -269,7 +264,7 @@ const second = await handler.fetch(
     ctx
 );
 check('env：XP_MAX_CONNECTIONS=1 时第二条连接被拒（429）', second.status === 429, `status=${second.status}`);
-check('env：拒绝日志里是生效值 1（不是默认 32）',
+check('env：拒绝日志里是生效值 1（不是默认 128）',
     logs.some((l) => l.includes('已达并发上限 1 条')), `logs=${logs.slice(-3).join(' | ')}`);
 
 // 空闲看门狗：1s 静默后应主动收口（轮询间隔按 timeout/2 自适应，最多 ~1.2s 内检测到）
