@@ -35,17 +35,17 @@ import {
  *  - Content-Type 用 application/octet-stream，不用参考压缩版里的 application/grpc（历史值）。
  */
 
-/** 并发上限默认值：按业主指定取 64（参考实现是 32）。超出直接 429，避免单个 isolate 被大量长连接抽干 */
-const XP_MAX_CONNECTIONS_DEFAULT = 64;
+/** 并发上限默认值：按业主指定取 128（参考实现是 32）。超出直接 429，避免单个 isolate 被大量长连接抽干 */
+const XP_MAX_CONNECTIONS_DEFAULT = 128;
 /** 首包（VLESS 头）安全上限：合法头最长约 1+16+1+255+1+2+1+255 ≈ 532 字节，8KB 只用来兜畸形/恶意包 */
 const XP_HEADER_LIMIT = 8 * 1024;
-/** 首包到达超时：客户端只建连接不发头时，不能让配额被无限占用（DoSing 本 isolate 的并发槽位，默认 64） */
+/** 首包到达超时：客户端只建连接不发头时，不能让配额被无限占用（DoSing 本 isolate 的并发槽位，默认 128） */
 const XP_HEADER_TIMEOUT_MS = 30_000;
 /**
- * 空闲超时默认值（秒）：两个方向都无数据即主动断开（按业主指定取 52s；参考实现是 30s）。
+ * 空闲超时默认值（秒）：两个方向都无数据即主动断开（按业主指定取 39s；参考实现是 30s）。
  * env `XP_IDLE_TIMEOUT_S` 可覆盖，**显式 0 = 关闭空闲断流**（长暂停/长缓冲的播放器需要）。
  */
-const XP_IDLE_TIMEOUT_S_DEFAULT = 52;
+const XP_IDLE_TIMEOUT_S_DEFAULT = 39;
 /**
  * 下行排队上限默认值（MB）：send() 是同步的，没法把背压反传给 remoteSocketToWS；
  * 超过这个积压量就收口，宁可断一个慢客户端也不让 isolate 内存被拖爆。
