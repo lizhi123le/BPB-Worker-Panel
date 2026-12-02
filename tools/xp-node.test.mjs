@@ -209,6 +209,8 @@ async function collect(phase, settings) {
         proxySettings_ver: '1',
         warpAccounts: JSON.stringify(WARP_ACCOUNTS)
     }));
+    // 额外 env（目前只有 XP_XMUX）：由父进程通过 XN_ENV 透传，避免为每个 env 取值各写一套 phase 逻辑
+    Object.assign(env, JSON.parse(process.env.XN_ENV || '{}'));
 
     let payload;
     if (phase.startsWith('raw-')) {
@@ -240,13 +242,14 @@ async function collect(phase, settings) {
     process.exit(0);
 }
 
-function runPhase(phase, settings) {
+function runPhase(phase, settings, envVars = null) {
     const child = spawnSync(process.execPath, [SELF], {
         stdio: 'inherit',
         env: {
             ...process.env,
             XN_PHASE: phase,
-            ...(settings ? { XN_SETTINGS: JSON.stringify(settings) } : {})
+            ...(settings ? { XN_SETTINGS: JSON.stringify(settings) } : {}),
+            ...(envVars ? { XN_ENV: JSON.stringify(envVars) } : {})
         }
     });
     if (child.error) {
@@ -301,8 +304,24 @@ const phases = [
 const legacySettings = { ...settings, randomPath: true, xhttpConfigs: true };
 delete legacySettings.xpConfigs;
 phases.push(['raw-legacy', legacySettings]);
+
+// 连接复用（XMUX）：env `XP_XMUX` 只在订阅生成期读取，所以必须走「同一份设置 + 不同 env」的对照，
+// 否则分不清某个字段是设置开关带来的还是 env 带来的。
+// 三份输出要逐项一致（raw extra / Xray JSON extra / mihomo reuse-settings），第四份（sing-box）必须没有。
+const xmuxPhases = [
+    ['raw-xmux', { ...settings, xpConfigs: true, randomPath: true }, { XP_XMUX: '1' }],
+    ['json-xmux', { ...settings, xpConfigs: true, randomPath: true }, { XP_XMUX: '1' }],
+    ['clash-xmux', { ...settings, xpConfigs: true, randomPath: true }, { XP_XMUX: '1' }],
+    // 覆盖语义：两个不同的键各改一次（预设 maxConnections=3 / hMaxReusableSecs=3600 都要被换掉）
+    ['raw-xmux-custom', { ...settings, xpConfigs: true, randomPath: true },
+        { XP_XMUX: 'maxConnections=1-2,hMaxReusableSecs=600' }],
+    ['raw-xmux-bad', { ...settings, xpConfigs: true, randomPath: true }, { XP_XMUX: 'maxConcurrency=abc' }],
+    // 默认值改成「启用」之后，显式关闭必须仍然有效（否则用户失去回滚开关）
+    ['raw-xmux-off', { ...settings, xpConfigs: true, randomPath: true }, { XP_XMUX: 'off' }]
+];
+phases.push(...xmuxPhases);
 let allOk = true;
-for (const [phase, phaseSettings] of phases) allOk = runPhase(phase, phaseSettings) && allOk;
+for (const [phase, phaseSettings, phaseEnv] of phases) allOk = runPhase(phase, phaseSettings, phaseEnv) && allOk;
 
 if (!allOk) {
     check('所有采集 phase 正常退出', false, '子进程失败，后续断言跳过');
@@ -353,9 +372,9 @@ if (!allOk) {
         pairs.length > 0 && pairs.every(({ node, ws }) => ws && node.remark === `${ws.remark} XHTTP`),
         JSON.stringify(pairs.map(({ node, ws }) => ({ x: node.remark, ws: ws ? `${ws.remark} XHTTP` : null }))));
 
-    const extras = onX.map((node) => {
-        try { return JSON.parse(node.extraRaw); } catch { return null; }
-    });
+    // extra 的解析只有一个实现（(g) 段的 xmux 断言复用同一个 helper，避免两处 try/catch 漂移）
+    const extraOf = (node) => { try { return JSON.parse(node.extraRaw); } catch { return null; } };
+    const extras = onX.map(extraOf);
     check('每个 XHTTP 节点的 extra 是合法 JSON', onX.length > 0 && extras.every(Boolean),
         JSON.stringify(onX.map((n) => n.extraRaw)));
     check('extra 的值与 UUID 派生一致（xPaddingHeader=UUID[1,7) / xPaddingKey=_UUID[25,31)）',
@@ -537,6 +556,73 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
         sbFixed.outbounds.filter(isSbXp).length > 0 &&
             sbFixed.outbounds.filter(isSbXp).every((node) => node.transportPath === '/'),
         JSON.stringify(sbFixed.outbounds.filter(isSbXp).map((n) => n.transportPath)));
+
+    // ── (g) 连接复用（XMUX）：env XP_XMUX 三份输出 + 一份必须缺席
+    // 契约来源：Xray 文档 XHTTPObject 的 extra.xmux（camelCase、六项写全）；
+    //          mihomo v1.19.23+ 的 xhttp-opts.reuse-settings（kebab-case、Range 字段是字符串）。
+    // 预设值 = cmliu/edgetunnel 那一组（按业主指定）：4 条连接、并发不限、不复用次数上限、3600s 轮换。
+    const XP_XMUX_PRESET = {
+        maxConcurrency: 0,
+        maxConnections: 3,
+        cMaxReuseTimes: 0,
+        hMaxRequestTimes: 0,
+        hMaxReusableSecs: 3600,
+        hKeepAlivePeriod: 0
+    };
+    const MIHOMO_PRESET = {
+        'max-concurrency': '0',
+        'max-connections': '3',
+        'c-max-reuse-times': '0',
+        'h-max-request-times': '0',
+        'h-max-reusable-secs': '3600',
+        'h-keep-alive-period': 0
+    };
+    const xmuxOf = (node) => extraOf(node)?.xmux ?? null;
+    const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+    // XP_XMUX 的默认值已按业主指定改为「启用」：未设 env 时下发预设。
+    // 显式 `1` 与未设必须给出同一份对象 —— 这条对照取代了原来的「默认不出现 xmux」回归钉。
+    check('未设 XP_XMUX：默认就下发预设（六项齐全、camelCase 键名）',
+        onX.length > 0 && onX.every((node) => sameJson(xmuxOf(node), XP_XMUX_PRESET)),
+        JSON.stringify(onX.slice(0, 2).map(extraOf)));
+
+    const rawXmux = load('raw-xmux').nodes;
+    const rawXmuxX = rawXmux.filter(isXp);
+    const rawXmuxWs = rawXmux.filter((node) => !isXp(node) && node.protocol === 'vless');
+    check('XP_XMUX=1 与未设等价：显式开启得到同一份预设',
+        rawXmuxX.length > 0 && rawXmuxX.every((node) => sameJson(xmuxOf(node), XP_XMUX_PRESET)),
+        JSON.stringify(rawXmuxX.map(xmuxOf)));
+    check('XP_XMUX 只作用于 xhttp 节点：WS 链接的 extra 里不出现 xmux（ws 没有 H2/H3 复用语义）',
+        rawXmuxWs.length > 0 && rawXmuxWs.every((node) => !('xmux' in (extraOf(node) || {}))),
+        JSON.stringify(rawXmuxWs.map(extraOf)));
+
+    const jsonXmuxX = load('json-xmux').rows.filter((row) => row.network === 'xhttp');
+    check('Xray JSON：xhttpSettings.extra.xmux 与 raw extra.xmux 逐字一致（同一份来源）',
+        jsonXmuxX.length > 0 && jsonXmuxX.every((row) => sameJson(row.extra?.xmux, XP_XMUX_PRESET)),
+        JSON.stringify(jsonXmuxX.map((row) => row.extra?.xmux)));
+
+    const clashXmuxX = load('clash-xmux').clash.proxies.filter((proxy) => proxy.network === 'xhttp');
+    check('Clash/mihomo：xhttp-opts.reuse-settings 为 kebab-case，五个 Range 字段是字符串',
+        clashXmuxX.length > 0 && clashXmuxX.every((p) => sameJson(p.xpOpts?.['reuse-settings'], MIHOMO_PRESET)),
+        JSON.stringify(clashXmuxX.map((p) => p.xpOpts?.['reuse-settings'])));
+
+    // 覆盖语义：预设先铺满、再按 k=v 覆盖 —— 否则「只写一项」会让内核把其余项当 0（官方 WARNING）
+    const customX = load('raw-xmux-custom').nodes.filter(isXp);
+    check('XP_XMUX=maxConnections=1-2,hMaxReusableSecs=600：只覆盖指定项，其余保持预设',
+        customX.length > 0 && customX.every((node) => sameJson(xmuxOf(node),
+            { ...XP_XMUX_PRESET, maxConnections: '1-2', hMaxReusableSecs: 600 })),
+        JSON.stringify(customX.map(xmuxOf)));
+
+    // 非法值 → fail-closed：回到「无 xmux」。静默打开一个用户以为关着的功能，比关掉更危险。
+    const badX = load('raw-xmux-bad').nodes.filter(isXp);
+    check('XP_XMUX=maxConcurrency=abc（非法值）：整条关闭，订阅回到无 xmux 形态',
+        badX.length > 0 && badX.every((node) => !('xmux' in (extraOf(node) || {}))),
+        JSON.stringify(badX.map(extraOf)));
+
+    const xmuxOffX = load('raw-xmux-off').nodes.filter(isXp);
+    check('XP_XMUX=off（显式关闭）：订阅回到无 xmux 形态（回滚开关有效）',
+        xmuxOffX.length > 0 && xmuxOffX.every((node) => !('xmux' in (extraOf(node) || {}))),
+        JSON.stringify(xmuxOffX.map(extraOf)));
 }
 
 out('');

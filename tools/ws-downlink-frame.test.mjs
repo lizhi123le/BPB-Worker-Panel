@@ -391,9 +391,9 @@ for (let i = 0; i < 15; i++) {
     await sleep(100);
 }
 const defaultLines = logs.slice(logsBeforeDefaults).filter((l) => l.includes('downlink '));
-// 默认值已按业主指定调整为 20MiB/s（20971520 B/s）/ 900MiB（突发 3MiB：见下一段的显式 env 用例，
+// 默认值已按业主指定调整为 15MiB/s（15728640 B/s）/ 900MiB（突发 2MiB：见下一段的显式 env 用例，
 // 这里只钉「未设 env 时生效的是哪个数」，所以断言的是 B/s 与预算的绝对值）。
-check('默认值：下行速率上限默认 20MiB/s', defaultLines.some((l) => l.includes('cap=20971520B/s')),
+check('默认值：下行速率上限默认 15MiB/s', defaultLines.some((l) => l.includes('cap=15728640B/s')),
     `lines=${defaultLines.slice(-2).join(' | ')}`);
 check('默认值：会话字节预算默认 900MB', defaultLines.some((l) => l.includes('budget=943718400B')),
     `lines=${defaultLines.slice(-2).join(' | ')}`);
