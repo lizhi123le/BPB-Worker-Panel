@@ -1,4 +1,4 @@
-import { envNumber, safeErrorMessage, createSessionWatchdog, WATCHDOG_INTERVAL_MS, type SessionWatchdog } from '@common';
+import { createSignatureGate, envNumber, safeErrorMessage, createSessionWatchdog, WATCHDOG_INTERVAL_MS, type SessionWatchdog } from '@common';
 import {
     envConnectionLimit,
     handleTCPOutBound,
@@ -47,8 +47,13 @@ const XP_HEADER_TIMEOUT_MS = 30_000;
  */
 const XP_IDLE_TIMEOUT_S_DEFAULT = 39;
 /**
- * 下行排队上限默认值（MB）：send() 是同步的，没法把背压反传给 remoteSocketToWS；
- * 超过这个积压量就收口，宁可断一个慢客户端也不让 isolate 内存被拖爆。
+ * 下行排队上限默认值（MB）：**兜底那一层**，不是主防线。
+ *
+ * 背压开启（默认）时，队列在 {@link XP_BACKPRESSURE_WINDOW_KB_DEFAULT} 附近就被拦住了，
+ * 正常情况下压根涨不到这里；这条闸的实战位置是「背压被显式关掉」的部署
+ * （`XP_DOWNLINK_BACKPRESSURE=0`），以及背压自身的兜底 —— send() 的返回值本来就可能
+ * 没人 await（合批器那条同步 flush 就是这种调用方）。宁可断一个慢客户端，
+ * 也不让 isolate 内存被拖爆。
  * env `XP_MAX_QUEUED_MB` 可覆盖，**显式 0 = 关闭该保护**。
  */
 const XP_MAX_QUEUED_MB_DEFAULT = 8;
@@ -57,11 +62,81 @@ const XP_MAX_QUEUED_MB_DEFAULT = 8;
  * 下行已经过 WS 侧同一个令牌桶（WS_DOWNLINK_BPS）限速，所以"客户端比上限慢"时队列仍会涨。
  * 旧行为是一越过上限立刻 terminate（短时抖动也断）；现在要求**持续超限**超过这个窗口才断。
  * 按业主指定取 2s（只吸收同一秒级别的抖动，不做长窗口容忍 —— 实测 12s 效果不佳）。
+ * 注意：背压（`XP_DOWNLINK_BACKPRESSURE`）开启时队列根本涨不到上限，这个窗口只在
+ * 背压被关掉（或不走背压的调用方，如合批器的同步 flush）时才真正参与决策。
  * env `XP_QUEUE_GRACE_S` 覆盖，0 = 立即断（旧行为）。
  */
 const XP_QUEUE_GRACE_S_DEFAULT = 2;
-/** 下行流的排队策略上限：desiredSize 按字节计，send() 用它判断积压 */
+/** 下行流的排队策略上限：desiredSize 按字节计，send() 用它判断积压。
+ *  背压开启时这个值被 `XP_DOWNLINK_BACKPRESSURE` 的窗口取代（见下），它退化成关闭态的默认值。 */
 const XP_STREAM_HIGH_WATER = 64 * 1024;
+
+/**
+ * ===== 下行背压（env `XP_DOWNLINK_BACKPRESSURE`，**默认开启**）=====
+ *
+ * 为什么 XHTTP 能这么做而 WS 不能：WS 的 `send()` 返回 `void`、`WebSocket` 没有
+ * `bufferedAmount`，「客户端还收得动吗」这个信号在 WS 侧根本不存在，只能用一个
+ * 猜测出来的速率上限（`WS_DOWNLINK_BPS`）当替代品。XHTTP 的响应体是本 isolate 里的
+ * `ReadableStream` —— `desiredSize` 就是那个缺失的信号，`pull()` 就是「客户端读走了一部分」
+ * 的通知。所以这里不需要猜：客户端读多快，后端 socket 就被读多快。
+ *
+ * 交付顺序刻意是「**先 enqueue、再等**」：
+ *   - enqueue 必须同步完成，否则合批器 flush 里那条不被 await 的 `send()` 会和主循环的
+ *     大块直发**交错**，字节顺序直接颠倒（这是数据损坏，不是性能问题）；
+ *   - 等待通过**返回值**表达 —— `remoteSocketToWS` 的 `sendAndWaitIfPossible` 会 await 它
+ *     （common.ts），于是「谁在等」自然落到下行泵的下一次 `read()` 上：不读，后端 socket
+ *     就不再收，TCP 窗口关上，背压一路回到源站。
+ *
+ * 三条硬约束（改动前务必读懂）：
+ *   ① `pull()` **必须返回一个未决 Promise**。返回 `undefined` 或已决 Promise 时，规范里的
+ *      `CallPullIfNeeded` 会因为 `desiredSize > 0` 反复重入 pull —— 一个纯微任务自旋，
+ *      直接把 CPU 打满（这正是本功能要省的东西）。
+ *   ② 每次 enqueue 之后必须**放开**上一轮 pull（见 releasePull）。不放开，运行时永远不会
+ *      再向我们要数据；一旦用户把队列读空，两边互等 —— 死锁到空闲看门狗来收尸。
+ *   ③ pull 迟迟不来时**不能**提前放开（理由见 `XP_DRAIN_STALL_LOG_MS`）：活性交给空闲看门狗。
+ *
+ * 窗口（= 响应流的 highWaterMark）默认 {@link XP_BACKPRESSURE_WINDOW_KB_DEFAULT}：
+ * 它同时是「允许积压多少」和「窗口多大」。太小会退化成停等式传输（每块都要等一次客户端的
+ * 读取事件），太大就回到「队列涨到内存出事」。512KiB 相对 `XP_MAX_QUEUED_MB` 那条断流线小
+ * 一个数量级，又足够吸收客户端侧几十毫秒的抖动。
+ */
+const XP_BACKPRESSURE_WINDOW_KB_DEFAULT = 512;
+/** 窗口钳制区间（KiB）：下界 64 与旧 highWaterMark 相同（不能小于一个读块），上界只作笔误护栏 */
+const XP_BACKPRESSURE_WINDOW_KB_MIN = 64;
+const XP_BACKPRESSURE_WINDOW_KB_MAX = 4096;
+/**
+ * 卡住多久打一行诊断（毫秒）。
+ *
+ * **只诊断，不放开**：客户端缓冲满（TCP 层背压）与「运行时没给 pull 信号」在这里
+ * 无法区分，而「提前放开」会把正常的缓冲暂停变成「积压涨到上限再断流」的回归。
+ * 真正的活性兜底是空闲看门狗（`XP_IDLE_TIMEOUT_S`，默认 39s）：卡住时两个方向都不再
+ * touch()，到点会干净收口，客户端重连。把 `XP_IDLE_TIMEOUT_S` 设为 0 就等于同时放弃了
+ * 这条兜底 —— 那之后「一直等」就是本功能本身的行为（客户端恢复读取即恢复传输）。
+ */
+const XP_DRAIN_STALL_LOG_MS = 3000;
+
+/** 「生效值只在变化时打一行」的闸门（与 WS 侧连接上限共用同一实现） */
+const backpressureGate = createSignatureGate();
+
+/**
+ * 解析 env `XP_DOWNLINK_BACKPRESSURE`，返回**窗口字节数**，0 = 关闭（回到旧行为）。
+ *
+ * 数值语义一律交给 `envNumber`（全仓唯一实现），本函数只补它不做的两件事：
+ *   - **默认开启，显式 0 = 关闭**：默认值是 512KiB 而不是 0，所以「未设」与「显式 0」必须
+ *     分开（`zeroMeansOff`）—— 这是本仓所有旋钮的统一语法（`WS_DOWNLINK_BPS=0`、
+ *     `XP_MAX_QUEUED_MB=0` 同款），不另造一套词表；
+ *   - 钳制 + 越界告警：窗口 × 并发上限就是 isolate 的最坏内存，写错一个零的代价是 OOM。
+ * 未设 / 非数字 / 负数 → 默认窗口（fail-closed：写错了不能静默变成「关闭保护」）。
+ */
+function downlinkBackpressureWindowBytes(): number {
+    const kb = Math.floor(envNumber('XP_DOWNLINK_BACKPRESSURE', XP_BACKPRESSURE_WINDOW_KB_DEFAULT, true));
+    if (kb <= 0) return 0;                      // 显式 0：关闭
+    const clamped = Math.min(XP_BACKPRESSURE_WINDOW_KB_MAX, Math.max(XP_BACKPRESSURE_WINDOW_KB_MIN, kb));
+    if (clamped !== kb && backpressureGate.isNew(String(kb))) {
+        console.warn(`[xp] XP_DOWNLINK_BACKPRESSURE=${kb}KiB 超出 ${XP_BACKPRESSURE_WINDOW_KB_MIN}~${XP_BACKPRESSURE_WINDOW_KB_MAX}KiB 安全范围，按 ${clamped}KiB 处理`);
+    }
+    return clamped * 1024;
+}
 
 const XP_RESPONSE_HEADERS = {
     'X-Accel-Buffering': 'no',
@@ -162,6 +237,8 @@ function xpLimits(): {
     idleTimeoutMs: number;
     maxQueuedBytes: number;
     graceMs: number;
+    /** 下行背压窗口（字节）：0 = 关闭（回到「只按积压断流」的旧行为） */
+    backpressureBytes: number;
 } {
     const { value: maxConnections } = envConnectionLimit('XP_MAX_CONNECTIONS', XP_MAX_CONNECTIONS_DEFAULT);
     const idleTimeoutSec = envNumber('XP_IDLE_TIMEOUT_S', XP_IDLE_TIMEOUT_S_DEFAULT, true);
@@ -171,7 +248,8 @@ function xpLimits(): {
         maxConnections,
         idleTimeoutMs: idleTimeoutSec > 0 ? Math.floor(idleTimeoutSec * 1000) : 0,
         maxQueuedBytes: queuedMb > 0 ? Math.floor(queuedMb * 1024 * 1024) : 0,
-        graceMs: Math.floor(graceSec * 1000)
+        graceMs: Math.floor(graceSec * 1000),
+        backpressureBytes: downlinkBackpressureWindowBytes()
     };
 }
 
@@ -216,6 +294,63 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
     /** 记活动：看门狗未装（XP_IDLE_TIMEOUT_S=0）时是 no-op */
     const touch = () => { watchdog?.touch(); };
 
+    // ===== 下行背压状态（策略与不变式见文件头的 XP_BACKPRESSURE 注释块）=====
+    /** 当前这轮 pull：promise 交给运行时，release 由 releasePull 调用。
+     *  两者是同一状态的两面，合成一个对象 —— 分成两个变量就得手工保持同步。 */
+    let pendingPull: { promise: Promise<void>; release: () => void } | null = null;
+    /** 被背压拦住、正在等「运行时下次 pull」的发送者（下行泵 + 合批器同步 flush，至多两条） */
+    const drainWaiters = new Set<() => void>();
+    /** 「卡住」诊断只打一行，避免一个慢连接刷屏 */
+    let drainStallLogged = false;
+
+    /** 放行全部等待者（pull 到达 = 队列回到水位以下；连接收口 = 让泵链路退出） */
+    function wakeDrainWaiters(): void {
+        if (!drainWaiters.size) return;
+        // 先复制再回调：finish 会从集合里删自己，边遍历边删虽然合法但阅读成本更高
+        for (const wake of [...drainWaiters]) wake();
+    }
+
+    /** 取当前这轮 pull 的 Promise（没有就新建）。规范保证同一时刻只有一轮 pull 在飞，
+     *  所以不会覆盖掉一个还没放开的句柄。 */
+    function takePull(): Promise<void> {
+        if (pendingPull) return pendingPull.promise;
+        let release!: () => void;
+        const promise = new Promise<void>((resolve) => { release = resolve; });
+        pendingPull = { promise, release };
+        return promise;
+    }
+
+    /** 放开当前这轮 pull：告诉运行时「可以再向我要一次数据了」。
+     *  不放开就会出现约束 ② 的互等死锁（队列被读空，但运行时永远停在上一轮 pull 上）。 */
+    function releasePull(): void {
+        if (!pendingPull) return;
+        const pull = pendingPull;
+        pendingPull = null;
+        pull.release();
+    }
+
+    /** 等一次 pull（= 客户端读走了一部分）。终止时由 terminate() 统一放行。
+     *  下面那条定时器**只打诊断、不放行**，理由见 {@link XP_DRAIN_STALL_LOG_MS}。 */
+    function waitForDrain(): Promise<void> {
+        return new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                drainWaiters.delete(finish);
+                resolve();
+            };
+            drainWaiters.add(finish);
+            const timer = setTimeout(() => {
+                if (drainStallLogged) return;
+                drainStallLogged = true;
+                log(`downlink backpressure: no pull for ${XP_DRAIN_STALL_LOG_MS}ms (client buffering or no pull signal), still waiting`);
+            }, XP_DRAIN_STALL_LOG_MS);
+            // 测试桩（Node）里要能正常退出：一个挂住的等待不该把进程拖住；workerd 里是 no-op
+            (timer as unknown as { unref?: () => void })?.unref?.();
+        });
+    }
+
     /** 统一的收口：关 socket、关下行流、跑连接级清理钩子（UDP 的 DNS socket）、释放配额。
      *  所有退出路径都必须走到这里 —— 参考实现曾因建连失败漏释放配额，32 次失败后该路径恒 429。 */
     function terminate(): void {
@@ -243,23 +378,29 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
         // handleUDPOutBound 把 DNS socket 的清理登记进了 WS teardown 钩子表；
         // XHTTP 没有真正的 WS 事件，必须手动排空，否则 UDP-DNS 复用连接会半开残留。
         runWsCleanupHooks(fakeWebSocket as unknown as WebSocket);
+        // 被背压拦住的发送者也要放行，否则下行泵会永远停在那个 await 上（幂等，收口路径可能重入）
+        wakeDrainWaiters();
         release();
     }
 
     // 假 WebSocket：handleTCPOutBound / handleUDPOutBound 只用到这三个成员。
     // 用 unknown 双重断言交给 WS 类型，是为了**零改动**复用那两条已审计的出站/下行管道；
     // 与其复制一份决策逻辑，让类型在这里退一步是更小的风险。
-    const fakeWebSocket: { readyState: number; send(payload: ArrayBuffer | Uint8Array): void; close(code?: number, reason?: string): void } = {
+    // send() 的返回类型是 `void | Promise<void>`：背压开启且队列已满时返回一个 Promise，
+    // remoteSocketToWS 的 sendAndWaitIfPossible 会 await 它（不 await 也不影响正确性，
+    // 因为数据已经在返回前 enqueue 完了 —— 见下方「先 enqueue、再等」）。
+    const fakeWebSocket: { readyState: number; send(payload: ArrayBuffer | Uint8Array): void | Promise<void>; close(code?: number, reason?: string): void } = {
         get readyState() {
             return readyState;
         },
-        send(payload: ArrayBuffer | Uint8Array) {
+        send(payload: ArrayBuffer | Uint8Array): void | Promise<void> {
             if (terminated || readyState !== WS_READY_STATE_OPEN || !controllerRef) return;
             const data = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
             if (!data.byteLength) return;
-            // 积压过深说明客户端读得太慢。send 是同步的，没法在此 await 背压 ——
-            // 所以策略是「先限速（WS 侧令牌桶已在压）+ 容忍短暂尖峰，持续超限才断」：
-            // 只要队列在 graceMs 内回到水位以下就继续跑，避免 seek / 切集 / GC 抖动直接断流。
+            // 积压兜底（背压关闭时它才是唯一防线）：
+            // 这是同步 API，没法在此 await 背压 —— 所以策略是「先限速（WS 侧令牌桶已在压）
+            // + 容忍短暂尖峰，持续超限才断」：只要队列在 graceMs 内回到水位以下就继续跑，
+            // 避免 seek / 切集 / GC 抖动直接断流。
             const desired = controllerRef.desiredSize;
             if (limits.maxQueuedBytes > 0 && desired !== null && desired < -limits.maxQueuedBytes) {
                 if (!overflowSince) overflowSince = Date.now();
@@ -279,7 +420,16 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
                 controllerRef.enqueue(data.slice());
             } catch {
                 terminate();
+                return;
             }
+            // 交付完成 → 放开这轮 pull：让运行时在有余额时能再要一次数据
+            releasePull();
+            // 背压：先交付、再用**返回值**表达「等客户端读走再说」。
+            // 顺序不能反 —— 先等再 enqueue 会让合批器那条同步 flush 与主循环的大块直发交错，
+            // 字节顺序颠倒（见文件头约束的最重要一条）。
+            if (!limits.backpressureBytes) return;
+            const room = controllerRef.desiredSize;
+            if (room !== null && room <= 0) return waitForDrain();
         },
         close(_code?: number, _reason?: string) {
             if (terminated) return;
@@ -287,7 +437,14 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
         }
     };
 
-    const readable = new ReadableStream<Uint8Array>({
+    /**
+     * 下行响应流。
+     *
+     * 背压关闭时不注册 `pull`，与改动前逐字等价（只剩积压断流那条路）。
+     * 背压开启时 `pull` 只做两件事：放行上一轮等待者、交出一个**未决** Promise ——
+     * 永远不要在这里 enqueue（数据是后端 socket 推过来的，不是拉出来的）。
+     */
+    const streamSource: UnderlyingDefaultSource<Uint8Array> = {
         start(controller) {
             controllerRef = controller;
         },
@@ -295,7 +452,22 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
             // 客户端中途取消（断流/关页面）：下行流 cancel 是唯一能观测到的信号
             terminate();
         }
-    }, new ByteLengthQueuingStrategy({ highWaterMark: XP_STREAM_HIGH_WATER }));
+    };
+    if (limits.backpressureBytes > 0) {
+        streamSource.pull = () => {
+            // 运行时要数据 = 客户端读走了一部分 = 队列回到水位以下 → 放行被拦住的发送者
+            wakeDrainWaiters();
+            // 交出的必须是**未决** Promise（约束 ①）
+            return takePull();
+        };
+    }
+    const readable = new ReadableStream<Uint8Array>(
+        streamSource,
+        // 窗口即排队策略水位：背压开启时它同时决定「允许积压多少」与「何时放行」
+        new ByteLengthQueuingStrategy({
+            highWaterMark: limits.backpressureBytes || XP_STREAM_HIGH_WATER
+        })
+    );
 
     const fetcher = (request as any).fetcher;
     const userID = globalThis.globalConfig?.userID || '';
