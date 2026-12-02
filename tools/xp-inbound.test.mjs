@@ -24,6 +24,8 @@
  *   7. cmd=2/port=53（UDP DNS）：被识别并拨号；
  *   8. env 旋钮：XP_MAX_CONNECTIONS / XP_IDLE_TIMEOUT_S 的生效值与日志口径。
  *      （曾有一版「撞上限时淘汰最久无活动连接」的机制，已按业主决定撤销：上限只回 429。）
+ *   9. 下行背压（XP_DOWNLINK_BACKPRESSURE）：默认开启、可关闭、窗口可调，且
+ *      「客户端不读 → 后端不再被读」之后还能恢复（不能退化成死锁）。
  *
  * 前提：先构建过（npm run build，或快速版 NODE_ENV=mangle node scripts/build.js），
  * 本测试直接加载 .build/worker.reference.js（混淆前产物，行为等价且可读）。
@@ -271,6 +273,107 @@ check('env：拒绝日志里是生效值 1（不是默认 128）',
 await new Promise((resolve) => setTimeout(resolve, 1600));
 check('env：XP_IDLE_TIMEOUT_S=1 生效（静默 1s 后主动收口）',
     logs.some((l) => l.includes('idle for 1000ms')), `logs=${logs.slice(-3).join(' | ')}`);
+
+// ── 9) 下行背压（XP_DOWNLINK_BACKPRESSURE，默认开启）
+// 造一条「被读一次才产出一块」的后端：worker 在后端方向上读走了多少字节，就是
+// 「它有没有因为客户端不读而停下来」的直接证据。令牌桶用 WS_DOWNLINK_BPS=0 关掉，
+// 所以观察到的「停 / 不停」只可能来自背压本身。
+const BP_BLOCK = 64 * 1024;
+
+function makeProducerSocket(maxBlocks) {
+    let produced = 0;
+    return {
+        bytes: () => produced,
+        socket: {
+            opened: Promise.resolve(),
+            closed: new Promise(() => {}),
+            // type:'bytes' → 走 remoteSocketToWS 的 BYOB 读路径（与真实 socket 一致）
+            readable: new ReadableStream({
+                type: 'bytes',
+                pull(controller) {
+                    if (produced >= maxBlocks * BP_BLOCK) { controller.close(); return; }
+                    produced += BP_BLOCK;
+                    controller.enqueue(new Uint8Array(BP_BLOCK));
+                }
+            }),
+            writable: new WritableStream({ write() { /* 上行丢弃 */ } }),
+            close() {}
+        }
+    };
+}
+
+/**
+ * 发一次 XHTTP 请求，观测「客户端不读时后端被读走多少字节」，再读走 readBlocks 块。
+ * @param extraEnv 额外 env（WS_DOWNLINK_BPS 恒为 0：只看背压，不看令牌桶）
+ * @param readBlocks 读走多少块响应体（0 = 完全不读）
+ * @param holdMs 完全不读的持续时间（毫秒），用于观察「卡住」的诊断与行为
+ */
+async function runBackpressure(extraEnv, readBlocks, holdMs = 260) {
+    const producer = makeProducerSocket(64);            // 上限 4MiB
+    globalThis.connect = () => producer.socket;
+    logs.length = 0;
+    const response = await handler.fetch(new Request(`${ORIGIN}/`, {
+        method: 'POST',
+        headers: { Host: 'panel.example.com' },
+        // 永不 close：上行泵不提前 terminate，连接才会一直挂着
+        body: new ReadableStream({ start(controller) { controller.enqueue(vlessPacket()); } }),
+        duplex: 'half'
+    }), envFor(true, { WS_DOWNLINK_BPS: '0', ...extraEnv }), ctx);
+
+    // 客户端完全不读：给下行泵足够时间跑到「该停」的位置
+    await new Promise((resolve) => setTimeout(resolve, holdMs));
+    const idleProduced = producer.bytes();
+
+    let drained = 0;
+    if (readBlocks > 0) {
+        const reader = response.body.getReader();
+        while (drained < readBlocks * BP_BLOCK) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            drained += value.byteLength;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 80));   // 让下行泵补完这一轮
+        reader.cancel().catch(() => { /* 收口，别把流挂在测试里 */ });
+    }
+    return { status: response.status, idleProduced, afterRead: producer.bytes(), drained, logs: [...logs] };
+}
+
+// 9a) 默认（不设该 env）：默认开启，客户端不读 → 只放到窗口（512KiB = 8 块）就停
+let bp = await runBackpressure({}, 0);
+check('背压默认开启：客户端不读时后端停在窗口附近（≤10 块）',
+    bp.status === 200 && bp.idleProduced > 0 && bp.idleProduced <= 10 * BP_BLOCK,
+    `idleProduced=${bp.idleProduced} status=${bp.status} logs=${bp.logs.slice(-2).join(' | ')}`);
+
+// 9b) 显式关闭：回到旧行为 —— 客户端不读也一路读下去（4MiB 全读走，只受积压兜底限制）
+const bpOff = await runBackpressure({ XP_DOWNLINK_BACKPRESSURE: '0' }, 0);
+check('XP_DOWNLINK_BACKPRESSURE=0：背压关闭（后端被读走 ≥1MiB）',
+    bpOff.idleProduced >= 16 * BP_BLOCK,
+    `idleProduced=${bpOff.idleProduced} status=${bpOff.status}`);
+
+// 9c) 自定窗口 + 客户端恢复读取：既停得住，也要能继续跑（死锁会表现为 afterRead 不涨）
+const bpSmall = await runBackpressure({ XP_DOWNLINK_BACKPRESSURE: '128' }, 8);
+check('XP_DOWNLINK_BACKPRESSURE=128：窗口按 env 生效（不读时停在 ≤3 块）',
+    bpSmall.idleProduced > 0 && bpSmall.idleProduced <= 3 * BP_BLOCK,
+    `idleProduced=${bpSmall.idleProduced} status=${bpSmall.status}`);
+check('背压不退化：客户端开始读之后后端继续被读（无死锁）',
+    bpSmall.drained > 0 && bpSmall.afterRead > bpSmall.idleProduced,
+    `drained=${bpSmall.drained} idle=${bpSmall.idleProduced} after=${bpSmall.afterRead}`);
+check('背压路径在全速读取时不打「卡住」诊断',
+    !bpSmall.logs.some((l) => l.includes('no pull for')),
+    `logs=${bpSmall.logs.slice(-3).join(' | ')}`);
+
+// 9d) 客户端长时间不读（超过 3s 诊断阈值）：只记一行诊断，**不**提前放开。
+//     提前放开正是要避免的回归：客户端的正常缓冲暂停会变成「积压涨到上限再断流」。
+const bpStall = await runBackpressure({ XP_DOWNLINK_BACKPRESSURE: '64' }, 0, 3400);
+check('长时间不读：仍然停在水位（不提前放开）',
+    bpStall.idleProduced > 0 && bpStall.idleProduced <= 2 * BP_BLOCK,
+    `idleProduced=${bpStall.idleProduced}`);
+check('长时间不读：打一行「no pull for」诊断（只诊断，不当成失败）',
+    bpStall.logs.some((l) => l.includes('no pull for')),
+    `logs=${bpStall.logs.slice(-3).join(' | ')}`);
+check('长时间不读：连接没有被判成积压超限而收口',
+    !bpStall.logs.some((l) => l.includes('downlink backlog exceeded')),
+    `logs=${bpStall.logs.slice(-3).join(' | ')}`);
 
 // 恢复抛错桩，保持与文件开头一致的桩语义
 globalThis.connect = () => {
