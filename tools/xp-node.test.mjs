@@ -312,7 +312,7 @@ const xmuxPhases = [
     ['raw-xmux', { ...settings, xpConfigs: true, randomPath: true }, { XP_XMUX: '1' }],
     ['json-xmux', { ...settings, xpConfigs: true, randomPath: true }, { XP_XMUX: '1' }],
     ['clash-xmux', { ...settings, xpConfigs: true, randomPath: true }, { XP_XMUX: '1' }],
-    // 覆盖语义：两个不同的键各改一次（预设 maxConnections=3 / hMaxReusableSecs=3600 都要被换掉）
+    // 覆盖语义：两个不同的键各改一次（预设 maxConnections=0 / hMaxReusableSecs='1800-3000' 都要被换掉）
     ['raw-xmux-custom', { ...settings, xpConfigs: true, randomPath: true },
         { XP_XMUX: 'maxConnections=1-2,hMaxReusableSecs=600' }],
     ['raw-xmux-bad', { ...settings, xpConfigs: true, randomPath: true }, { XP_XMUX: 'maxConcurrency=abc' }],
@@ -560,22 +560,23 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
     // ── (g) 连接复用（XMUX）：env XP_XMUX 三份输出 + 一份必须缺席
     // 契约来源：Xray 文档 XHTTPObject 的 extra.xmux（camelCase、六项写全）；
     //          mihomo v1.19.23+ 的 xhttp-opts.reuse-settings（kebab-case、Range 字段是字符串）。
-    // 预设值 = cmliu/edgetunnel 那一组（按业主指定）：4 条连接、并发不限、不复用次数上限、3600s 轮换。
+    // 预设值 = Xray 官方形状 + `hKeepAlivePeriod: 15`（按业主指定）：连接数不封顶、按并发数开新连接、
+    // 复用次数与存活时长都用范围随机错峰、客户端每 15s 发 H2 PING。
     const XP_XMUX_PRESET = {
-        maxConcurrency: 0,
-        maxConnections: 3,
+        maxConcurrency: '16-32',
+        maxConnections: 0,
         cMaxReuseTimes: 0,
-        hMaxRequestTimes: 0,
-        hMaxReusableSecs: 3600,
-        hKeepAlivePeriod: 0
+        hMaxRequestTimes: '600-900',
+        hMaxReusableSecs: '1800-3000',
+        hKeepAlivePeriod: 15
     };
     const MIHOMO_PRESET = {
-        'max-concurrency': '0',
-        'max-connections': '3',
+        'max-concurrency': '16-32',
+        'max-connections': '0',
         'c-max-reuse-times': '0',
-        'h-max-request-times': '0',
-        'h-max-reusable-secs': '3600',
-        'h-keep-alive-period': 0
+        'h-max-request-times': '600-900',
+        'h-max-reusable-secs': '1800-3000',
+        'h-keep-alive-period': 15
     };
     const xmuxOf = (node) => extraOf(node)?.xmux ?? null;
     const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);

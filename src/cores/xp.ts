@@ -51,32 +51,35 @@ type XpXmuxValue = number | string;
 type XpXmux = Record<string, XpXmuxValue>;
 
 /**
- * 出厂预设：**照搬 cmliu/edgetunnel 的那一组**，按业主指定把 `maxConnections` 下调为 3。
+ * 出厂预设：**Xray 官方形状**（`maxConnections: 0` + `maxConcurrency: 16-32`，按并发数自动开新连接），
+ * 按业主指定再加 `hKeepAlivePeriod: 15` —— 客户端定期发 H2 PING，抵消 CDN/边缘对空闲连接的回收。
  *
- * 形态（改值前务必读懂，这组不是 Xray 官方默认的形状）：
- *   - `maxConnections: 3` + `maxConcurrency: 0`：前 3 个代理连接各开一条 H2 连接，之后在这 3 条上
- *     随机复用。内核里这两项互斥，`0` 即「该项不生效」，所以并发数不再触发新连接。
- *   - `cMaxReuseTimes: 0` / `hMaxRequestTimes: 0`：不复用次数上限（连接可被无限复用）。
- *   - `hMaxReusableSecs: 3600`：**唯一在生效**的轮换条件 —— 每条底层连接满 1 小时后换新。
- *   - `hKeepAlivePeriod: 0`：交给客户端默认（Chrome H2 45 秒）。
+ * 形态（改值前务必读懂，这组不是「只押几条连接」的形状）：
+ *   - `maxConnections: 0` + `maxConcurrency: "16-32"`：每 16~32 条并发代理连接新开一条 H2，底层连接数
+ *     不再封顶。内核里这两项互斥，`0` 即「该项不生效」，所以封顶不再由连接数触发。
+ *   - `cMaxReuseTimes: 0`：不复用次数上限。
+ *   - `hMaxRequestTimes: "600-900"` / `hMaxReusableSecs: "1800-3000"`：每条底层连接复用 600~900 次、
+ *     最多存活 1800~3000 秒。**两个范围值都是内核在区间内随机取值**，作用是错峰，不要改成定值。
+ *   - `hKeepAlivePeriod: 15`：客户端每 15 秒发一次 H2 PING。
  *
- * 与该组相伴的两个已知取舍（业主已知并保留，不是笔误）：
- *   ① 只押 3 条底层连接：其中一条被边缘/中间盒回收时，挂在它上面的所有代理连接会一起断；
- *   ② `3600` 是**定值**而非范围，各客户端的换连接时刻会同步（官方默认用
- *      `hMaxRequestTimes: "600-900"` + `hMaxReusableSecs: "1800-3000"` 的范围随机来错峰）。
- * 想回到官方形状只需用 env 覆盖（值覆盖预设，不需要改代码）：
- *   `XP_XMUX=maxConnections=0,maxConcurrency=16-32,hMaxRequestTimes=600-900,hMaxReusableSecs=1800-3000`
+ * 与该组相伴的取舍（业主已知并保留，不是笔误）：
+ *   ① 底层连接不再封顶：单条连接被边缘/中间盒回收时，受影响的只是挂在它上面的那部分代理连接；
+ *   ② `hKeepAlivePeriod: 15` 只保活「底层 H2 连接」，**不会**刷新 Worker 侧的空闲计时
+ *      （PING 不产生 POST body 字节）。空闲断流是另一条线：`XP_IDLE_TIMEOUT_S`，默认 0 = 关闭。
+ * 想回到旧形态（cmliu/edgetunnel 那一组：只押 3 条连接、`hMaxReusableSecs: 3600` 定值）只需用 env 覆盖
+ * （值覆盖预设，不需要改代码）：
+ *   `XP_XMUX=maxConnections=3,maxConcurrency=0,hMaxRequestTimes=0,hMaxReusableSecs=3600,hKeepAlivePeriod=0`
  *
  * 为什么六项必须写全：官方 WARNING —— 任意一项填值后，其余项**不再取内核默认值**。
  * 只写一两项会把其它项变成 0（= 不限制），那比「不写」更危险。
  */
 const XP_XMUX_PRESET: XpXmux = {
-    maxConcurrency: 0,
-    maxConnections: 3,
+    maxConcurrency: '16-32',
+    maxConnections: 0,
     cMaxReuseTimes: 0,
-    hMaxRequestTimes: 0,
-    hMaxReusableSecs: 3600,
-    hKeepAlivePeriod: 0
+    hMaxRequestTimes: '600-900',
+    hMaxReusableSecs: '1800-3000',
+    hKeepAlivePeriod: 15
 };
 
 /** 解析单个值：纯数字 → number；`a-b`（a ≤ b）→ 原样字符串范围；其它 → null（非法） */

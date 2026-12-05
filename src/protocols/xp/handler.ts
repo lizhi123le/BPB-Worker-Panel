@@ -42,10 +42,10 @@ const XP_HEADER_LIMIT = 8 * 1024;
 /** 首包到达超时：客户端只建连接不发头时，不能让配额被无限占用（DoSing 本 isolate 的并发槽位，默认 128） */
 const XP_HEADER_TIMEOUT_MS = 30_000;
 /**
- * 空闲超时默认值（秒）：两个方向都无数据即主动断开（按业主指定取 39s；参考实现是 30s）。
+ * 空闲超时默认值（秒）：两个方向都无数据即主动断开（按业主指定取 0 = 关闭；参考实现是 30s）。
  * env `XP_IDLE_TIMEOUT_S` 可覆盖，**显式 0 = 关闭空闲断流**（长暂停/长缓冲的播放器需要）。
  */
-const XP_IDLE_TIMEOUT_S_DEFAULT = 39;
+const XP_IDLE_TIMEOUT_S_DEFAULT = 0;
 /**
  * 下行排队上限默认值（MB）：**兜底那一层**，不是主防线。
  *
@@ -97,10 +97,10 @@ const XP_STREAM_HIGH_WATER = 64 * 1024;
  *
  * 窗口（= 响应流的 highWaterMark）默认 {@link XP_BACKPRESSURE_WINDOW_KB_DEFAULT}：
  * 它同时是「允许积压多少」和「窗口多大」。太小会退化成停等式传输（每块都要等一次客户端的
- * 读取事件），太大就回到「队列涨到内存出事」。512KiB 相对 `XP_MAX_QUEUED_MB` 那条断流线小
- * 一个数量级，又足够吸收客户端侧几十毫秒的抖动。
+ * 读取事件），太大就回到「队列涨到内存出事」。2048KiB 相对 `XP_MAX_QUEUED_MB`（8MB）那条
+ * 断流线仍有 4 倍余量，又足够吸收客户端侧几十毫秒的抖动。
  */
-const XP_BACKPRESSURE_WINDOW_KB_DEFAULT = 512;
+const XP_BACKPRESSURE_WINDOW_KB_DEFAULT = 2048;
 /** 窗口钳制区间（KiB）：下界 64 与旧 highWaterMark 相同（不能小于一个读块），上界只作笔误护栏 */
 const XP_BACKPRESSURE_WINDOW_KB_MIN = 64;
 const XP_BACKPRESSURE_WINDOW_KB_MAX = 4096;
@@ -109,9 +109,9 @@ const XP_BACKPRESSURE_WINDOW_KB_MAX = 4096;
  *
  * **只诊断，不放开**：客户端缓冲满（TCP 层背压）与「运行时没给 pull 信号」在这里
  * 无法区分，而「提前放开」会把正常的缓冲暂停变成「积压涨到上限再断流」的回归。
- * 真正的活性兜底是空闲看门狗（`XP_IDLE_TIMEOUT_S`，默认 39s）：卡住时两个方向都不再
- * touch()，到点会干净收口，客户端重连。把 `XP_IDLE_TIMEOUT_S` 设为 0 就等于同时放弃了
- * 这条兜底 —— 那之后「一直等」就是本功能本身的行为（客户端恢复读取即恢复传输）。
+ * 唯一的活性兜底是空闲看门狗（`XP_IDLE_TIMEOUT_S`）：卡住时两个方向都不再 touch()，
+ * 到点会干净收口，客户端重连。该看门狗默认**关闭**（`XP_IDLE_TIMEOUT_S_DEFAULT = 0`），
+ * 所以默认配置下「一直等」就是本功能本身的行为（客户端恢复读取即恢复传输，没人来收尸）。
  */
 const XP_DRAIN_STALL_LOG_MS = 3000;
 
@@ -122,10 +122,12 @@ const backpressureGate = createSignatureGate();
  * 解析 env `XP_DOWNLINK_BACKPRESSURE`，返回**窗口字节数**，0 = 关闭（回到旧行为）。
  *
  * 数值语义一律交给 `envNumber`（全仓唯一实现），本函数只补它不做的两件事：
- *   - **默认开启，显式 0 = 关闭**：默认值是 512KiB 而不是 0，所以「未设」与「显式 0」必须
+ *   - **默认开启，显式 0 = 关闭**：默认值是 2048KiB 而不是 0，所以「未设」与「显式 0」必须
  *     分开（`zeroMeansOff`）—— 这是本仓所有旋钮的统一语法（`WS_DOWNLINK_BPS=0`、
  *     `XP_MAX_QUEUED_MB=0` 同款），不另造一套词表；
- *   - 钳制 + 越界告警：窗口 × 并发上限就是 isolate 的最坏内存，写错一个零的代价是 OOM。
+ *   - 钳制 + 越界告警：窗口 × 并发上限就是 isolate 的最坏内存。默认 2048KiB ×
+ *     `XP_MAX_CONNECTIONS` 128 = 256MiB，已高于 isolate 的 128MB 上限 —— 那是「128 条同时
+ *     顶满窗口」的理论值，可接受；但再调大窗口或并发数时必须重新算这个乘积。
  * 未设 / 非数字 / 负数 → 默认窗口（fail-closed：写错了不能静默变成「关闭保护」）。
  */
 function downlinkBackpressureWindowBytes(): number {
@@ -630,8 +632,8 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
     return new Response(readable, { headers: XP_RESPONSE_HEADERS });
 
     /** 空闲看门狗：两个方向（上行 chunk / 下行 send）都算活动，静默超时才断开。
-     *  `XP_IDLE_TIMEOUT_S=0` 时 createSessionWatchdog 返回空实现（不装定时器）——
-     *  长暂停/长缓冲的播放器需要这个回滚开关。 */
+     *  **默认关闭**（`XP_IDLE_TIMEOUT_S_DEFAULT = 0`）：为 0 时 createSessionWatchdog 返回空实现
+     *  （不装定时器），长暂停/长缓冲的播放器因此不会被断流。需要兜底时把 env 设回正数。 */
     function startWatchdog(): void {
         // 轮询间隔跟随超时自适应：设 2s 却 5s 才检测是没意义的
         watchdog = createSessionWatchdog({
