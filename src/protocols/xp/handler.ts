@@ -35,8 +35,8 @@ import {
  *  - Content-Type 用 application/octet-stream，不用参考压缩版里的 application/grpc（历史值）。
  */
 
-/** 并发上限默认值：按业主指定取 128（参考实现是 32）。超出直接 429，避免单个 isolate 被大量长连接抽干 */
-const XP_MAX_CONNECTIONS_DEFAULT = 128;
+/** 并发上限默认值：按业主指定取 16（参考实现是 32）。超出直接 429，避免单个 isolate 被大量长连接抽干 */
+const XP_MAX_CONNECTIONS_DEFAULT = 16;
 /** 首包（VLESS 头）安全上限：合法头最长约 1+16+1+255+1+2+1+255 ≈ 532 字节，8KB 只用来兜畸形/恶意包 */
 const XP_HEADER_LIMIT = 8 * 1024;
 /** 首包到达超时：客户端只建连接不发头时，不能让配额被无限占用（DoSing 本 isolate 的并发槽位，默认 128） */
@@ -126,8 +126,8 @@ const backpressureGate = createSignatureGate();
  *     分开（`zeroMeansOff`）—— 这是本仓所有旋钮的统一语法（`WS_DOWNLINK_BPS=0`、
  *     `XP_MAX_QUEUED_MB=0` 同款），不另造一套词表；
  *   - 钳制 + 越界告警：窗口 × 并发上限就是 isolate 的最坏内存。默认 2048KiB ×
- *     `XP_MAX_CONNECTIONS` 128 = 256MiB，已高于 isolate 的 128MB 上限 —— 那是「128 条同时
- *     顶满窗口」的理论值，可接受；但再调大窗口或并发数时必须重新算这个乘积。
+ *     `XP_MAX_CONNECTIONS` 16 = 32MiB，低于 isolate 的 128MB 上限 —— 即使 16 条同时
+ *     顶满窗口也仍有余量；但再调大窗口或并发数时必须重新算这个乘积。
  * 未设 / 非数字 / 负数 → 默认窗口（fail-closed：写错了不能静默变成「关闭保护」）。
  */
 function downlinkBackpressureWindowBytes(): number {

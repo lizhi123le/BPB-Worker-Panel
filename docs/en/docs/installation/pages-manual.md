@@ -146,7 +146,7 @@ These environment variables control the reverse-proxy used to disguise the panel
 | `WS_IDLE_TIMEOUT_S` | `599` | Close a WebSocket session after this many seconds with no traffic in either direction. Guards slow/idle sessions that never trip the byte budget. Set `0` to disable. |
 | `WS_MAX_SESSION_S` | `899` | Hard cap on one WebSocket session's lifetime, kept below the platform's ~20 min grace window (Cloudflare otherwise ends long-lived connections with `outcome = loadShed` → client sees 1101). Closing first makes it a clean reconnect. Set `0` to disable. |
 | `WS_DOWNLINK_STATS` | `0` | Set to `1` to emit the per-second `downlink …` throughput line without setting the whole panel to Log Level = debug. |
-| `XP_MAX_CONNECTIONS` | `128` | Concurrent XHTTP tunnels per isolate (clamped 1–1024). |
+| `XP_MAX_CONNECTIONS` | `16` | Concurrent XHTTP tunnels per isolate (clamped 1–1024). |
 | `XP_IDLE_TIMEOUT_S` | `39` | Close an XHTTP tunnel after this many seconds with no traffic in either direction; `0` disables (needed for long pauses/buffering on 4K). |
 | `XP_MAX_QUEUED_MB` | `8` | **Fallback** downlink queue limit per XHTTP tunnel — only binds when backpressure is disabled (`0` disables this guard too). |
 | `XP_QUEUE_GRACE_S` | `2` | Grace before closing a tunnel whose queue stays above the limit (backpressure and the rate cap already apply); `0` = close immediately. |
