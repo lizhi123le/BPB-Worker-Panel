@@ -561,22 +561,22 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
     // 契约来源：Xray 文档 XHTTPObject 的 extra.xmux（camelCase、六项写全）；
     //          mihomo v1.19.23+ 的 xhttp-opts.reuse-settings（kebab-case、Range 字段是字符串）。
     // 预设值 = 封顶连接数形状（按业主指定）：maxConnections 2~3 条底层连接承载全部代理连接、
-    // maxConcurrency 不生效、复用次数与存活时长都用范围随机错峰、客户端每 12s 发 H2 PING。
+    // maxConcurrency 不生效、复用次数与存活时长都用范围随机错峰、客户端每 6s 发 H2 PING。
     const XP_XMUX_PRESET = {
         maxConcurrency: 0,
         maxConnections: '2-3',
         cMaxReuseTimes: 0,
-        hMaxRequestTimes: '16-32',
+        hMaxRequestTimes: '8-16',
         hMaxReusableSecs: '560-590',
-        hKeepAlivePeriod: 12
+        hKeepAlivePeriod: 6
     };
     const MIHOMO_PRESET = {
         'max-concurrency': '0',
         'max-connections': '2-3',
         'c-max-reuse-times': '0',
-        'h-max-request-times': '16-32',
+        'h-max-request-times': '8-16',
         'h-max-reusable-secs': '560-590',
-        'h-keep-alive-period': 12
+        'h-keep-alive-period': 6
     };
     const xmuxOf = (node) => extraOf(node)?.xmux ?? null;
     const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);

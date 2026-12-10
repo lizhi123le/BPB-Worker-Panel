@@ -58,14 +58,14 @@ type XpXmux = Record<string, XpXmuxValue>;
  *   - `maxConnections: "2-3"` + `maxConcurrency: 0`：内核在 2~3 条底层 H2 连接之间随机取值封顶，
  *     多条并发代理连接复用这同一批底层连接。内核里这两项互斥，`0` 即「该项不生效」。
  *   - `cMaxReuseTimes: 0`：不复用次数上限。
- *   - `hMaxRequestTimes: "16-32"` / `hMaxReusableSecs: "560-590"`：每条底层连接复用 16~32 次、
+ *   - `hMaxRequestTimes: "8-16"` / `hMaxReusableSecs: "560-590"`：每条底层连接复用 8~16 次、
  *     最多存活 560~590 秒。**两个范围值都是内核在区间内随机取值**，作用是错峰，不要改成定值。
- *   - `hKeepAlivePeriod: 12`：客户端每 12 秒发一次 H2 PING。
+ *   - `hKeepAlivePeriod: 6`：客户端每 6 秒发一次 H2 PING。
  *
  * 与该组相伴的取舍（业主已知并保留，不是笔误）：
  *   ① 底层连接数封顶很紧：单条连接被边缘/中间盒回收时，受影响的代理连接比例很高
  *      （连接数越少，单点回收的冲击越集中）；
- *   ② `hKeepAlivePeriod: 12` 只保活「底层 H2 连接」，**不会**刷新 Worker 侧的空闲计时
+ *   ② `hKeepAlivePeriod: 6` 只保活「底层 H2 连接」，**不会**刷新 Worker 侧的空闲计时
  *      （PING 不产生 POST body 字节）。空闲断流是另一条线：`XP_IDLE_TIMEOUT_S`，默认 39。
  * 想回到「按并发数自动开新连接」的形态（Xray 官方形状）只需用 env 覆盖
  * （值覆盖预设，不需要改代码）：
@@ -78,9 +78,9 @@ const XP_XMUX_PRESET: XpXmux = {
     maxConcurrency: 0,
     maxConnections: '2-3',
     cMaxReuseTimes: 0,
-    hMaxRequestTimes: '16-32',
+    hMaxRequestTimes: '8-16',
     hMaxReusableSecs: '560-590',
-    hKeepAlivePeriod: 12
+    hKeepAlivePeriod: 6
 };
 
 /** 解析单个值：纯数字 → number；`a-b`（a ≤ b）→ 原样字符串范围；其它 → null（非法） */
