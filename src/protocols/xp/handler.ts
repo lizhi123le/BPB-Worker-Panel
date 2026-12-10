@@ -42,10 +42,10 @@ const XP_HEADER_LIMIT = 8 * 1024;
 /** 首包到达超时：客户端只建连接不发头时，不能让配额被无限占用（DoSing 本 isolate 的并发槽位，默认 128） */
 const XP_HEADER_TIMEOUT_MS = 30_000;
 /**
- * 空闲超时默认值（秒）：两个方向都无数据即主动断开（按业主指定取 0 = 关闭；参考实现是 30s）。
+ * 空闲超时默认值（秒）：两个方向都无数据即主动断开（按业主指定取 39s；参考实现也是 39s）。
  * env `XP_IDLE_TIMEOUT_S` 可覆盖，**显式 0 = 关闭空闲断流**（长暂停/长缓冲的播放器需要）。
  */
-const XP_IDLE_TIMEOUT_S_DEFAULT = 0;
+const XP_IDLE_TIMEOUT_S_DEFAULT = 39;
 /**
  * 下行排队上限默认值（MB）：**兜底那一层**，不是主防线。
  *
@@ -110,8 +110,8 @@ const XP_BACKPRESSURE_WINDOW_KB_MAX = 4096;
  * **只诊断，不放开**：客户端缓冲满（TCP 层背压）与「运行时没给 pull 信号」在这里
  * 无法区分，而「提前放开」会把正常的缓冲暂停变成「积压涨到上限再断流」的回归。
  * 唯一的活性兜底是空闲看门狗（`XP_IDLE_TIMEOUT_S`）：卡住时两个方向都不再 touch()，
- * 到点会干净收口，客户端重连。该看门狗默认**关闭**（`XP_IDLE_TIMEOUT_S_DEFAULT = 0`），
- * 所以默认配置下「一直等」就是本功能本身的行为（客户端恢复读取即恢复传输，没人来收尸）。
+ * 到点会干净收口，客户端重连。该看门狗默认**开启**（`XP_IDLE_TIMEOUT_S_DEFAULT = 39`）；
+ * 设 `XP_IDLE_TIMEOUT_S=0` 关掉它，则「一直等」就是本功能本身的行为（客户端恢复读取即恢复传输，没人来收尸）。
  */
 const XP_DRAIN_STALL_LOG_MS = 3000;
 
@@ -632,8 +632,8 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
     return new Response(readable, { headers: XP_RESPONSE_HEADERS });
 
     /** 空闲看门狗：两个方向（上行 chunk / 下行 send）都算活动，静默超时才断开。
-     *  **默认关闭**（`XP_IDLE_TIMEOUT_S_DEFAULT = 0`）：为 0 时 createSessionWatchdog 返回空实现
-     *  （不装定时器），长暂停/长缓冲的播放器因此不会被断流。需要兜底时把 env 设回正数。 */
+     *  **默认开启**（`XP_IDLE_TIMEOUT_S_DEFAULT = 39`）：设 `XP_IDLE_TIMEOUT_S=0` 时
+     *  createSessionWatchdog 返回空实现（不装定时器），长暂停/长缓冲的播放器因此不会被断流。 */
     function startWatchdog(): void {
         // 轮询间隔跟随超时自适应：设 2s 却 5s 才检测是没意义的
         watchdog = createSessionWatchdog({

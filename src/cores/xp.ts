@@ -51,35 +51,36 @@ type XpXmuxValue = number | string;
 type XpXmux = Record<string, XpXmuxValue>;
 
 /**
- * 出厂预设：**Xray 官方形状**（`maxConnections: 0` + `maxConcurrency: 16-32`，按并发数自动开新连接），
- * 按业主指定再加 `hKeepAlivePeriod: 15` —— 客户端定期发 H2 PING，抵消 CDN/边缘对空闲连接的回收。
+ * 出厂预设（按业主指定）：**封顶连接数**形状 —— `maxConnections: "2-3"` + `maxConcurrency: 0`，
+ * 即每 2~3 条底层 H2 连接承载全部代理连接，底层连接数封顶 3，`maxConcurrency` 不生效。
  *
- * 形态（改值前务必读懂，这组不是「只押几条连接」的形状）：
- *   - `maxConnections: 0` + `maxConcurrency: "16-32"`：每 16~32 条并发代理连接新开一条 H2，底层连接数
- *     不再封顶。内核里这两项互斥，`0` 即「该项不生效」，所以封顶不再由连接数触发。
+ * 形态（改值前务必读懂，这组不是「按并发数自动开连接」的形状）：
+ *   - `maxConnections: "2-3"` + `maxConcurrency: 0`：内核在 2~3 条底层 H2 连接之间随机取值封顶，
+ *     多条并发代理连接复用这同一批底层连接。内核里这两项互斥，`0` 即「该项不生效」。
  *   - `cMaxReuseTimes: 0`：不复用次数上限。
- *   - `hMaxRequestTimes: "600-900"` / `hMaxReusableSecs: "1800-3000"`：每条底层连接复用 600~900 次、
- *     最多存活 1800~3000 秒。**两个范围值都是内核在区间内随机取值**，作用是错峰，不要改成定值。
- *   - `hKeepAlivePeriod: 15`：客户端每 15 秒发一次 H2 PING。
+ *   - `hMaxRequestTimes: "16-32"` / `hMaxReusableSecs: "560-590"`：每条底层连接复用 16~32 次、
+ *     最多存活 560~590 秒。**两个范围值都是内核在区间内随机取值**，作用是错峰，不要改成定值。
+ *   - `hKeepAlivePeriod: 12`：客户端每 12 秒发一次 H2 PING。
  *
  * 与该组相伴的取舍（业主已知并保留，不是笔误）：
- *   ① 底层连接不再封顶：单条连接被边缘/中间盒回收时，受影响的只是挂在它上面的那部分代理连接；
- *   ② `hKeepAlivePeriod: 15` 只保活「底层 H2 连接」，**不会**刷新 Worker 侧的空闲计时
- *      （PING 不产生 POST body 字节）。空闲断流是另一条线：`XP_IDLE_TIMEOUT_S`，默认 0 = 关闭。
- * 想回到旧形态（cmliu/edgetunnel 那一组：只押 3 条连接、`hMaxReusableSecs: 3600` 定值）只需用 env 覆盖
+ *   ① 底层连接数封顶很紧：单条连接被边缘/中间盒回收时，受影响的代理连接比例很高
+ *      （连接数越少，单点回收的冲击越集中）；
+ *   ② `hKeepAlivePeriod: 12` 只保活「底层 H2 连接」，**不会**刷新 Worker 侧的空闲计时
+ *      （PING 不产生 POST body 字节）。空闲断流是另一条线：`XP_IDLE_TIMEOUT_S`，默认 39。
+ * 想回到「按并发数自动开新连接」的形态（Xray 官方形状）只需用 env 覆盖
  * （值覆盖预设，不需要改代码）：
- *   `XP_XMUX=maxConnections=3,maxConcurrency=0,hMaxRequestTimes=0,hMaxReusableSecs=3600,hKeepAlivePeriod=0`
+ *   `XP_XMUX=maxConnections=0,maxConcurrency=16-32,hMaxRequestTimes=600-900,hMaxReusableSecs=1800-3000,hKeepAlivePeriod=15`
  *
  * 为什么六项必须写全：官方 WARNING —— 任意一项填值后，其余项**不再取内核默认值**。
  * 只写一两项会把其它项变成 0（= 不限制），那比「不写」更危险。
  */
 const XP_XMUX_PRESET: XpXmux = {
-    maxConcurrency: '16-32',
-    maxConnections: 0,
+    maxConcurrency: 0,
+    maxConnections: '2-3',
     cMaxReuseTimes: 0,
-    hMaxRequestTimes: '600-900',
-    hMaxReusableSecs: '1800-3000',
-    hKeepAlivePeriod: 15
+    hMaxRequestTimes: '16-32',
+    hMaxReusableSecs: '560-590',
+    hKeepAlivePeriod: 12
 };
 
 /** 解析单个值：纯数字 → number；`a-b`（a ≤ b）→ 原样字符串范围；其它 → null（非法） */
@@ -108,13 +109,13 @@ let xmuxCache: { raw: string; value: XpXmux | undefined } | null = null;
  *   - **未设 / 空串 → 出厂预设（默认启用，按业主指定）**；
  *   - `0` / `off` / `false` / `no` → 关闭（输出与引入本功能前逐字一致）；
  *   - `1` / `on` / `true` / `yes` / `default` → 出厂预设（与「未设」等价，保留只为显式化）；
- *   - `键=值,键=值` → 在预设上**覆盖**指定项（键名用 Xray 的 camelCase，值可写 `16-32` 范围）；
+ *   - `键=值,键=值` → 在预设上**覆盖**指定项（键名用 Xray 的 camelCase，值可写 `2-3` 范围）；
  *   - 任一项键名未知或值非法 → **整条关掉并告警**（fail-closed：宁可不下发，
  *     也不能因为一个拼写错误就静默下发一份用户以为改过的配置）。
  *
  * 互斥的那一对怎么覆盖（语义见上面预设的形态说明，这里只给写法）：
- * 想封顶连接数 → `maxConnections=1-2,maxConcurrency=0`；
- * 想按并发数自动开新连接 → `maxConcurrency=16-32,maxConnections=0`。
+ * 想封顶连接数 → `maxConnections=2-3,maxConcurrency=0`（与当前预设同形）；
+ * 想按并发数自动开新连接 → `maxConcurrency=16-32,maxConnections=0`（Xray 官方形状）。
  */
 function buildXpXmux(): XpXmux | undefined {
     const raw = (globalThis as any).env?.XP_XMUX;
