@@ -61,12 +61,12 @@ const XP_MAX_QUEUED_MB_DEFAULT = 8;
  * 积压容忍窗口默认值（秒）：**先限速、后断流**。
  * 下行已经过 WS 侧同一个令牌桶（WS_DOWNLINK_BPS）限速，所以"客户端比上限慢"时队列仍会涨。
  * 旧行为是一越过上限立刻 terminate（短时抖动也断）；现在要求**持续超限**超过这个窗口才断。
- * 按业主指定取 2s（只吸收同一秒级别的抖动，不做长窗口容忍 —— 实测 12s 效果不佳）。
+ * 按业主指定取 1s（只吸收同一秒级别的抖动，不做长窗口容忍 —— 实测 12s 效果不佳）。
  * 注意：背压（`XP_DOWNLINK_BACKPRESSURE`）开启时队列根本涨不到上限，这个窗口只在
  * 背压被关掉（或不走背压的调用方，如合批器的同步 flush）时才真正参与决策。
  * env `XP_QUEUE_GRACE_S` 覆盖，0 = 立即断（旧行为）。
  */
-const XP_QUEUE_GRACE_S_DEFAULT = 2;
+const XP_QUEUE_GRACE_S_DEFAULT = 1;
 /** 下行流的排队策略上限：desiredSize 按字节计，send() 用它判断积压。
  *  背压开启时这个值被 `XP_DOWNLINK_BACKPRESSURE` 的窗口取代（见下），它退化成关闭态的默认值。 */
 const XP_STREAM_HIGH_WATER = 64 * 1024;

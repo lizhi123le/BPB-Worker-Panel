@@ -114,15 +114,15 @@ export function probePrivacyPadding(chunk: ArrayBuffer, state: PrivacyProbe): Ar
  *   下行 BYOB 池 1~3 × 64KiB（按需分配；只做小块的连接只用 1 块，4K 这类大块流会用满 3 槽 = 192KiB）
  * + 下行合批缓冲 1~2 × 24~40KiB（首次 flush 才分配第二块）
  * + 上行合批缓冲 1~2 × 32KiB
- * 典型 ≈ 136KiB，最坏 ≈ 336KiB（三条都吃满）；128 条即 17MiB ~ 43MiB，256 条即 34MiB ~ 86MiB。
+ * 典型 ≈ 136KiB，最坏 ≈ 336KiB（三条都吃满），默认 32 条约 4MiB ~ 11MiB。
  * 上行积压另有 isolate 级预算（见下方 WS_UPLINK_ISOLATE_MB_DEFAULT，按建连时的活动连接数折算），
  * 因此"每连接有界、整体无界"这个漏洞已经堵住（注意：折算是**建连时一次性的**，
  * 不是实时总账，见 uplinkIsolateCap 的说明）；剩下的是缓冲本身。
  *
- * 这个值**可用 env `WS_MAX_CONNECTIONS` 调整**（默认 256，钳制到 1~1024）：
- * 256 是按业主指定放开的取值 —— 它已把「每连接缓冲最坏 336KiB」推到 86MiB，
- * 只剩约 42MiB 给伪装缓存（12MB）与其余运行时开销，**余量比 128 时明显更薄**；
- * 若只自用，降到 32~64 更稳。确实需要更多并发时请同步观察 Memory 指标
+ * 这个值**可用 env `WS_MAX_CONNECTIONS` 调整**（默认 32，钳制到 1~1024）：
+ * 32 是按业主指定的取值 —— 「每连接缓冲最坏 336KiB」合计约 11MiB，
+ * 相对 isolate 的 128MB 上限留有大量余量给伪装缓存（12MB）与其余运行时开销；
+ * 确实需要更多并发时请同步观察 Memory 指标
  * （Workers 的 exceededMemory 不会提前告警）。
  * 高于默认值会打一条 warn（**只在 env 变化时打一次**），因为上限写错一个零就是把 isolate 打死。
  *
@@ -134,7 +134,7 @@ export function probePrivacyPadding(chunk: ArrayBuffer, state: PrivacyProbe): Ar
  * 注意口径：计数是**每 isolate** 的（同一 isolate 内共享，不同 isolate 各自记账），
  * 所以它不是全局并发上限；env 设 `0` 或非法值都回退默认值（永不表示"禁止连接"）。
  */
-const WS_MAX_CONNECTIONS_DEFAULT = 256;
+const WS_MAX_CONNECTIONS_DEFAULT = 32;
 /** 「连接上限只在 env 变化时打一条」的闸门（与伪装熔断预算、会话看门狗共用同一实现） */
 const connLimitGate = createSignatureGate();
 
@@ -154,12 +154,13 @@ function wsMaxConnections(): number {
  *
  * ⚠️ 已知近似（不是实时总账）：折算发生在**建连那一刻**，之后每个连接按自己的静态上限运行。
  * 因此「N MiB 总预算」只在建连瞬间成立 —— 早建的连接保留较大额度，且每连接下限 256KiB
- * 会让并发超过 `N × 4` 条后总额度超出预算。默认 32MiB + 默认 256 条连接时，
- * **下限 256KiB 全程生效**（32MiB/256 = 128KiB < 下限），实际可达 256 × 256KiB = 64MiB，
- * 即「32MiB 预算」此时并不成立，真正的天花板是 `WS_MAX_CONNECTIONS × 256KiB`。
+ * 会让并发超过 `N × 4` 条后总额度超出预算。默认 16MiB + 默认 32 条连接时，
+ * 每条可分到 512KiB（高于 256KiB 下限，下限不生效），总额度就是 16MiB 预算本身；
+ * 若把 `WS_MAX_CONNECTIONS` 调高到超过 64 条（16MiB/N < 256KiB），下限会重新全程生效，
+ * 真正的天花板变成 `WS_MAX_CONNECTIONS × 256KiB`。
  * 要真正做成 isolate 总账，得改成按帧共享计数器计费/退还。
  */
-const WS_UPLINK_ISOLATE_MB_DEFAULT = 32;
+const WS_UPLINK_ISOLATE_MB_DEFAULT = 16;
 const WS_UPLINK_PER_CONN_FLOOR = 256 * 1024;
 
 function uplinkIsolateCap(): number {

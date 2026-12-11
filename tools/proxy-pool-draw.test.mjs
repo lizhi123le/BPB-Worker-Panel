@@ -150,6 +150,20 @@ globalThis.WebSocketPair = class {
     }
 };
 
+/** 回收本次连接占用的「每 isolate 连接上限」名额。
+ *  为什么要显式做：本用例会连续开几十到上百次连接（全量入池要 30 次、退避回池 12 次、v6 20 次…），
+ *  而 `WS_MAX_CONNECTIONS` 默认值远小于这个总次数；桩的 `close()` 不会自动触发监听器，
+ *  不手动驱动清理钩子，累计到上限之后每一次都会拿到 429（表现为「日志空、drawn=null」）。
+ *  与 ws-connection-limit.test.mjs 的 releaseAll 同一手法。 */
+function releaseConnectionSlots(pair) {
+    if (!pair) return;
+    for (const socket of [pair[0], pair[1]]) {
+        if (!socket) continue;
+        socket.readyState = 3;
+        socket.listeners.close?.forEach((fn) => fn());
+    }
+}
+
 /** 本次连接内所有 TCP 建连尝试（探测 + 竞速拨号都会打到这里）。
  *  分两份记：拼好的 `host:port` 字符串只用于日志，**裸 hostname** 才是断言用的集合 ——
  *  IPv6 地址本身含冒号，用 `split(':')[0]` 解析会把 `2001:db8::1` 截成 `2001`，v6 断言必然假绿。 */
@@ -305,6 +319,8 @@ async function runConnection(query = '?qj=only', target = TARGET, waitMs = CONN_
     });
     const response = await handler.fetch(request, env, ctx);
     await new Promise((r) => setTimeout(r, waitMs));
+    // 观测完立刻归还名额：本用例靠「累计几十次串行连接」铺覆盖，不回收就会撞上每 isolate 的连接上限
+    releaseConnectionSlots(response.webSocket);
     // 断言集合用裸 hostname：IPv6 地址自带冒号，不能再按 ':' 切分
     const probed = new Set(dialedHostsThisConnection);
     const drawLog = logs.find((l) => /got \d+ IPs for proxy .* drawing \d+/.test(l)) || '';
