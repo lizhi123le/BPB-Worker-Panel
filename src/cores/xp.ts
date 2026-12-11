@@ -58,7 +58,7 @@ type XpXmux = Record<string, XpXmuxValue>;
  *   - `maxConnections: "2-3"` + `maxConcurrency: 0`：内核在 2~3 条底层 H2 连接之间随机取值封顶，
  *     多条并发代理连接复用这同一批底层连接。内核里这两项互斥，`0` 即「该项不生效」。
  *   - `cMaxReuseTimes: 0`：不复用次数上限。
- *   - `hMaxRequestTimes: "3-5"` / `hMaxReusableSecs: "560-590"`：每条底层连接复用 3~5 次、
+ *   - `hMaxRequestTimes: "6-9"` / `hMaxReusableSecs: "560-590"`：每条底层连接复用 6~9 次、
  *     最多存活 560~590 秒。**两个范围值都是内核在区间内随机取值**，作用是错峰，不要改成定值。
  *   - `hKeepAlivePeriod: 6`：客户端每 6 秒发一次 H2 PING。
  *
@@ -78,7 +78,7 @@ const XP_XMUX_PRESET: XpXmux = {
     maxConcurrency: 0,
     maxConnections: '2-3',
     cMaxReuseTimes: 0,
-    hMaxRequestTimes: '3-5',
+    hMaxRequestTimes: '6-9',
     hMaxReusableSecs: '560-590',
     hKeepAlivePeriod: 6
 };

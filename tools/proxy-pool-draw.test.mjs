@@ -151,10 +151,15 @@ globalThis.WebSocketPair = class {
 };
 
 /** 回收本次连接占用的「每 isolate 连接上限」名额。
- *  为什么要显式做：本用例会连续开几十到上百次连接（全量入池要 30 次、退避回池 12 次、v6 20 次…），
- *  而 `WS_MAX_CONNECTIONS` 默认值远小于这个总次数；桩的 `close()` 不会自动触发监听器，
- *  不手动驱动清理钩子，累计到上限之后每一次都会拿到 429（表现为「日志空、drawn=null」）。
- *  与 ws-connection-limit.test.mjs 的 releaseAll 同一手法。 */
+ *
+ *  为什么要显式做：本用例会连续开几十次连接（全量入池 30 次、退避回池 12 次、v6 20 次…），
+ *  远超 `WS_MAX_CONNECTIONS` 默认值；不归还名额，累计到上限之后每一次都会拿到 429
+ *  （表现为「日志空、drawn=null」，CI 慢机上更容易撞到）。
+ *
+ *  归还的正确途径是**派发真实的 close 事件**：名额释放挂在 `registerWsCleanup` 的钩子表上，
+ *  而钩子表只能由 `makeReadableWebSocketStream` 里那个 `addEventListener("close", …)` →
+ *  `runWsCleanupHooks()` 驱动。直接调 `listeners.close` 之外的东西（包括只改 readyState）
+ *  都不会触发钩子表 —— 这是第一版修复无效的原因。 */
 function releaseConnectionSlots(pair) {
     if (!pair) return;
     for (const socket of [pair[0], pair[1]]) {
@@ -292,6 +297,12 @@ const env = {
     SUB_PATH: 'ws-test-sub-path',
     PROXY_IP: PROXY_DOMAIN, // 反代池实体：hasCustomProxyIPs=true
     FALLBACK: 'www.hcaptcha.com',
+    // 本用例要串行开几十上百次连接（阶段 A 30 次 + 退避回池 12 次 + v6 20 次 + 大池/地区/退避… 全程 100+），
+    // 远超 WS 每 isolate 连接上限的默认值（32）。而上限的归还依赖 close 事件驱动清理钩子，
+    // 在桩里只能靠我们手动派发 —— 时机（钩子是否已注册）与机器快慢相关，CI 上会漏归还并返回 429。
+    // 这里把上限抬到远高于本用例的连接总数：它测的是「反代池抽取」，不是连接上限本身
+    //（上限行为由 ws-connection-limit.test.mjs 专门钉）。
+    WS_MAX_CONNECTIONS: '4096',
     kv: makeKv()
 };
 
