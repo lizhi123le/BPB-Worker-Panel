@@ -566,7 +566,7 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
         maxConcurrency: 0,
         maxConnections: '2-3',
         cMaxReuseTimes: 0,
-        hMaxRequestTimes: '6-9',
+        hMaxRequestTimes: '9-16',
         hMaxReusableSecs: '560-590',
         hKeepAlivePeriod: 6
     };
@@ -574,7 +574,7 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
         'max-concurrency': '0',
         'max-connections': '2-3',
         'c-max-reuse-times': '0',
-        'h-max-request-times': '6-9',
+        'h-max-request-times': '9-16',
         'h-max-reusable-secs': '560-590',
         'h-keep-alive-period': 6
     };

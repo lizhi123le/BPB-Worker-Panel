@@ -338,10 +338,10 @@ async function runBackpressure(extraEnv, readBlocks, holdMs = 260) {
     return { status: response.status, idleProduced, afterRead: producer.bytes(), drained, logs: [...logs] };
 }
 
-// 9a) 默认（不设该 env）：默认开启，客户端不读 → 只放到窗口（2048KiB = 32 块）就停
+// 9a) 默认（不设该 env）：默认开启，客户端不读 → 只放到窗口（1024KiB = 16 块）就停
 let bp = await runBackpressure({}, 0);
-check('背压默认开启：客户端不读时后端停在窗口附近（≤34 块）',
-    bp.status === 200 && bp.idleProduced > 0 && bp.idleProduced <= 34 * BP_BLOCK,
+check('背压默认开启：客户端不读时后端停在窗口附近（≤18 块）',
+    bp.status === 200 && bp.idleProduced > 0 && bp.idleProduced <= 18 * BP_BLOCK,
     `idleProduced=${bp.idleProduced} status=${bp.status} logs=${bp.logs.slice(-2).join(' | ')}`);
 
 // 9b) 显式关闭：回到旧行为 —— 客户端不读也一路读下去（4MiB 全读走，只受积压兜底限制）
