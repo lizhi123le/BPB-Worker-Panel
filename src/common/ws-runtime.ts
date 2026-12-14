@@ -2,9 +2,8 @@ import {
     DEFAULT_PROXY_IPS,
     OFFICIAL_DIRECT_IPS,
     parseHostPort,
-    parseProxyIPWithRegion,
     resolveUrlEntries,
-    selectProxyIPByRegion
+    selectProxyIPsByRegion
 } from '@utils';
 
 /**
@@ -169,15 +168,13 @@ export async function prepareWsRuntimeConfig(request: Request, env: Env): Promis
     }
 
     // 对齐 cfnew：连接时按 workerRegion 动态选择 Proxy IP（服务端选择，不暴露给客户端）
-    // 仅当列表含 @ 地区标签时收敛到匹配域名（纯 IP/IP:port 列表不收敛，全部参与 IP 池轮询）
+    // 仅当列表含地区标签时收敛到该地区的**全部**匹配条目（整组一起作为反代池参与后续竞速，
+    // 而不是只留一条）；纯 IP/IP:port 列表不收敛，全部参与 IP 池轮询。
     // CF 为 anycast，无地区选择概念：跳过收敛，避免 countryToRegion('CF')→'SG' 把 10 IP 池塌缩成 1 个
     if (effectiveRegionMatch && globalThis.wsConfig.workerRegion !== 'CF' && effectivePanelIPs.length > 0) {
-        const hasRegionTags = effectivePanelIPs.some(p => parseProxyIPWithRegion(p).region);
-        if (hasRegionTags) {
-            const selected = selectProxyIPByRegion(effectivePanelIPs, globalThis.wsConfig.workerRegion);
-            if (selected) {
-                globalThis.wsConfig.panelIPs = [selected];
-            }
+        const selected = selectProxyIPsByRegion(effectivePanelIPs, globalThis.wsConfig.workerRegion);
+        if (selected.length > 0) {
+            globalThis.wsConfig.panelIPs = selected;
         }
     }
 }

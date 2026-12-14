@@ -513,10 +513,12 @@ export function splitEntryLine(entry: string): string[] {
     return parts;
 }
 
-/** 括号在 URL 的查询串里合法，但不少网关会拒收裸 `{` / `}` —— 发请求前只把这两个字符编码
- *  （不碰已有的 `%` 序列，避免把 `%7B` 二次编码成 `%257B`）。缓存键与日志仍用原串。 */
+/** 括号在 URL 的查询串里合法，但不少网关会拒收裸 `{` / `}`；`#` 在 URL 里会被当成 fragment
+ *  而不会发给服务端（远程清单模板 `format={ip}:{port}#{region}` 需要它留在查询串里）。
+ *  发请求前只把这三个字符编码（不碰已有的 `%` 序列，避免把 `%7B` 二次编码成 `%257B`）。
+ *  缓存键与日志仍用原串。 */
 function encodeUrlForFetch(url: string): string {
-    return url.replace(/\{/g, '%7B').replace(/\}/g, '%7D');
+    return url.replace(/\{/g, '%7B').replace(/\}/g, '%7D').replace(/#/g, '%23');
 }
 
 /** 解析地址列表里的**远程清单**：`http(s)://…` 取回内容后按行替换成池条目。
@@ -1700,12 +1702,96 @@ export const REGION_NEIGHBORS: Record<string, string[]> = {
     JP: ['SG', 'KR', 'US'],
     KR: ['JP', 'SG', 'US'],
     HK: ['SG', 'JP', 'KR'],
-    DE: ['NL', 'GB', 'SE', 'FI'],
-    SE: ['DE', 'NL', 'FI', 'GB'],
-    NL: ['DE', 'GB', 'SE', 'FI'],
-    FI: ['SE', 'DE', 'NL', 'GB'],
-    GB: ['DE', 'NL', 'SE', 'FI'],
+    DE: ['NL', 'BE', 'FR', 'AT', 'CH', 'CZ', 'PL', 'DK', 'SE', 'FI', 'GB', 'LU', 'IT'],
+    SE: ['NO', 'DK', 'FI', 'DE', 'NL', 'GB', 'EE', 'LV', 'LT', 'PL', 'IS'],
+    NL: ['BE', 'DE', 'GB', 'FR', 'LU', 'DK', 'SE', 'FI', 'AT', 'CH'],
+    FI: ['SE', 'EE', 'NO', 'RU', 'DE', 'DK', 'IS', 'LV', 'LT', 'GB', 'NL'],
+    GB: ['IE', 'FR', 'BE', 'NL', 'DE', 'NO', 'DK', 'SE', 'FI'],
+    FR: ['GB', 'BE', 'NL', 'DE', 'CH', 'IT', 'ES', 'LU', 'IE'],
+    PL: ['DE', 'CZ', 'SK', 'UA', 'BY', 'LT', 'RU', 'HU', 'AT', 'SE'],
+    RU: ['BY', 'UA', 'PL', 'LT', 'LV', 'EE', 'FI', 'MD'],
+    CH: ['DE', 'FR', 'IT', 'AT', 'LU'],
+    LV: ['LT', 'EE', 'RU', 'BY', 'PL', 'FI', 'SE'],
+    AT: ['DE', 'CH', 'IT', 'SI', 'SK', 'HU', 'CZ'],
+    BE: ['NL', 'FR', 'DE', 'LU', 'GB'],
+    DK: ['DE', 'SE', 'NO', 'NL', 'GB'],
+    NO: ['SE', 'DK', 'FI', 'DE', 'GB', 'IS'],
+    IE: ['GB', 'FR', 'NL', 'BE', 'DE'],
+    IT: ['FR', 'CH', 'AT', 'SI', 'DE', 'ES', 'GR', 'MT'],
+    ES: ['PT', 'FR', 'IT', 'DE', 'GB'],
+    PT: ['ES', 'FR', 'GB', 'DE'],
+    CZ: ['DE', 'AT', 'SK', 'PL', 'HU'],
+    GR: ['AL', 'MK', 'BG', 'TR', 'IT', 'CY', 'RS', 'RO'],
+    HU: ['AT', 'SK', 'RO', 'RS', 'HR', 'SI', 'UA', 'CZ'],
+    RO: ['MD', 'UA', 'HU', 'BG', 'RS', 'TR', 'PL'],
+    BG: ['RO', 'GR', 'RS', 'MK', 'TR', 'MD'],
+    MD: ['RO', 'UA', 'BY', 'RU', 'PL'],
+    UA: ['PL', 'SK', 'HU', 'RO', 'MD', 'BY', 'RU', 'CZ', 'BG'],
+    BY: ['RU', 'PL', 'LT', 'LV', 'UA', 'MD'],
+    HR: ['SI', 'HU', 'RS', 'BA', 'ME', 'AT', 'IT'],
+    RS: ['BA', 'HR', 'HU', 'RO', 'BG', 'ME', 'MK', 'AL', 'SK'],
+    BA: ['HR', 'RS', 'ME', 'SI', 'HU', 'IT'],
+    ME: ['RS', 'BA', 'HR', 'AL', 'MK', 'HU', 'IT'],
+    MK: ['GR', 'RS', 'BG', 'AL', 'RO', 'TR'],
+    SK: ['CZ', 'AT', 'PL', 'HU', 'UA', 'SI'],
+    SI: ['AT', 'HR', 'IT', 'HU', 'CZ', 'SK'],
+    EE: ['LV', 'FI', 'RU', 'LT', 'SE', 'BY', 'PL'],
+    LT: ['LV', 'EE', 'PL', 'BY', 'RU', 'FI', 'SE'],
+    IS: ['GB', 'SE', 'NO', 'DK', 'FI', 'IE'],
+    LU: ['BE', 'FR', 'DE', 'NL'],
+    MT: ['IT', 'GR', 'DE', 'GB', 'ES'],
+    CY: ['GR', 'TR', 'IL', 'LB', 'DE', 'GB', 'IT'],
+    AL: ['GR', 'RS', 'MK', 'ME', 'IT', 'BG', 'TR'],
 };
+
+/** 按大洲归类的地区码（前端地区选项 + 常见远程清单国家）。
+ *  指定地区没有精确命中时，先用同洲邻居重新匹配，再退回原有地区归并/全量回退。 */
+const CONTINENT_REGIONS: Record<string, string[]> = {
+    ASIA: [
+        'SG', 'HK', 'JP', 'KR', 'IN', 'TW', 'MY', 'TH', 'VN', 'PH', 'ID',
+        'KH', 'LA', 'MM', 'MN', 'NP', 'PK', 'BD', 'LK', 'KZ', 'KG', 'UZ',
+        'AE', 'SA', 'QA', 'KW', 'OM', 'IL', 'TR', 'IR', 'GE',
+        'CN', 'MO', 'AM', 'AZ', 'BN', 'TL', 'AF', 'BT', 'MV', 'TJ', 'TM',
+        'SY', 'IQ', 'LB', 'JO', 'YE', 'BH', 'PS', 'KP',
+    ],
+    EUROPE: [
+        'DE', 'GB', 'FR', 'NL', 'SE', 'FI', 'PL', 'RU', 'CH', 'LV',
+        'AT', 'BE', 'DK', 'NO', 'IE', 'IT', 'ES', 'PT', 'CZ', 'GR', 'HU',
+        'RO', 'BG', 'MD', 'UA', 'BY', 'HR', 'RS', 'SK', 'SI', 'EE', 'LT',
+        'IS', 'LU', 'MT', 'CY', 'AL', 'BA', 'ME', 'MK',
+    ],
+    AMERICAS: [
+        'US', 'CA', 'MX', 'BR', 'AR', 'CL', 'CO', 'PE', 'VE', 'EC', 'UY',
+        'PY', 'BO', 'CR', 'PA', 'GT', 'DO', 'CU', 'PR', 'GY', 'SR', 'NI',
+        'HN', 'SV', 'BZ', 'HT', 'JM', 'BS', 'TT', 'BB',
+    ],
+    OCEANIA: ['AU', 'NZ'],
+    AFRICA: ['ZA', 'EG', 'NG', 'KE'],
+};
+
+const REGION_CONTINENT: Record<string, string> = (() => {
+    const map: Record<string, string> = {};
+    for (const [continent, codes] of Object.entries(CONTINENT_REGIONS)) {
+        for (const code of codes) map[code] = continent;
+    }
+    return map;
+})();
+
+/** 同洲邻居优先级：原有邻居中的同洲项 → 同洲其余地区 → 原有跨洲邻居。 */
+function getRegionNeighborIdentities(identity: string): string[] {
+    const continent = REGION_CONTINENT[identity];
+    if (!continent) return [];
+    const sameContinent = new Set(CONTINENT_REGIONS[continent]);
+    const ordered: string[] = [];
+    const add = (code: string) => {
+        if (code !== identity && !ordered.includes(code)) ordered.push(code);
+    };
+    const explicit = REGION_NEIGHBORS[identity] || [];
+    explicit.filter(code => sameContinent.has(code)).forEach(add);
+    CONTINENT_REGIONS[continent].forEach(add);
+    explicit.filter(code => !sameContinent.has(code)).forEach(add);
+    return ordered;
+}
 
 const COUNTRY_TO_REGION: Record<string, string> = {
     GL: 'GL',
@@ -1736,17 +1822,48 @@ const COUNTRY_TO_REGION: Record<string, string> = {
     DK: 'SE',
     NO: 'SE',
     IE: 'GB',
+    MX: 'US',
+    BR: 'US',
+    AR: 'US',
+    CL: 'US',
+    CO: 'US',
+    PE: 'US',
+    VE: 'US',
+    EC: 'US',
+    UY: 'US',
+    PY: 'US',
+    BO: 'US',
+    CR: 'US',
+    PA: 'US',
+    GT: 'US',
+    DO: 'US',
+    CU: 'US',
+    PR: 'US',
+    PT: 'DE',
+    CZ: 'DE',
+    GR: 'DE',
+    HU: 'DE',
+    RO: 'DE',
+    BG: 'DE',
+    MD: 'RU',
+    UA: 'PL',
+    BY: 'RU',
+    HR: 'DE',
+    RS: 'DE',
+    BA: 'DE',
+    ME: 'DE',
+    MK: 'DE',
+    SK: 'DE',
+    SI: 'DE',
+    EE: 'FI',
+    LT: 'LV',
+    IS: 'SE',
+    LU: 'NL',
+    MT: 'DE',
+    CY: 'DE',
+    AL: 'DE',
 };
 
-/** Emoji flag → ISO 3166-1 alpha-2 country code */
-const EMOJI_TO_COUNTRY: Record<string, string> = {
-    '🇺🇸': 'US', '🇸🇬': 'SG', '🇯🇵': 'JP', '🇰🇷': 'KR',
-    '🇩🇪': 'DE', '🇸🇪': 'SE', '🇳🇱': 'NL', '🇫🇮': 'FI', '🇬🇧': 'GB',
-    '🇨🇳': 'CN', '🇹🇼': 'TW', '🇨🇦': 'CA', '🇫🇷': 'FR',
-    '🇦🇺': 'AU', '🇮🇹': 'IT', '🇪🇸': 'ES', '🇨🇭': 'CH',
-    '🇧🇪': 'BE', '🇩🇰': 'DK', '🇳🇴': 'NO', '🇮🇪': 'IE',
-    '🇮🇳': 'IN', '🇵🇱': 'PL', '🇷🇺': 'RU', '🇱🇻': 'LV',
-};
 /** Chinese country/region name → ISO 3166-1 alpha-2 country code */
 const CN_NAME_TO_COUNTRY: Record<string, string> = {
     '美国': 'US', '新加坡': 'SG', '日本': 'JP', '韩国': 'KR',
@@ -1756,32 +1873,132 @@ const CN_NAME_TO_COUNTRY: Record<string, string> = {
     '瑞士': 'CH', '奥地利': 'AT', '比利时': 'BE', '丹麦': 'DK',
     '挪威': 'NO', '爱尔兰': 'IE', '俄罗斯': 'RU', '印度': 'IN',
     '波兰': 'PL', '拉脱维亚': 'LV', '全球': 'GL',
+    '香港': 'HK', '中国香港': 'HK', '澳门': 'MO', '中国澳门': 'MO',
+    '中国台湾': 'TW', '马来西亚': 'MY', '泰国': 'TH',
+    '越南': 'VN', '菲律宾': 'PH', '印度尼西亚': 'ID', '印尼': 'ID',
+    '柬埔寨': 'KH', '老挝': 'LA', '缅甸': 'MM', '蒙古': 'MN',
+    '尼泊尔': 'NP', '巴基斯坦': 'PK', '孟加拉国': 'BD', '斯里兰卡': 'LK',
+    '哈萨克斯坦': 'KZ', '吉尔吉斯斯坦': 'KG', '土耳其': 'TR',
+    '阿联酋': 'AE', '沙特阿拉伯': 'SA', '以色列': 'IL', '卡塔尔': 'QA',
+    '科威特': 'KW', '阿曼': 'OM', '伊朗': 'IR', '格鲁吉亚': 'GE',
+    '亚美尼亚': 'AM', '阿塞拜疆': 'AZ', '阿尔巴尼亚': 'AL',
+    '巴西': 'BR', '墨西哥': 'MX', '阿根廷': 'AR', '智利': 'CL',
+    '哥伦比亚': 'CO', '秘鲁': 'PE', '多米尼加': 'DO', '新西兰': 'NZ', '南非': 'ZA',
+    '埃及': 'EG', '尼日利亚': 'NG', '肯尼亚': 'KE',
+    '葡萄牙': 'PT', '捷克': 'CZ', '希腊': 'GR', '匈牙利': 'HU',
+    '罗马尼亚': 'RO', '保加利亚': 'BG', '摩尔多瓦': 'MD',
+    '乌克兰': 'UA', '白俄罗斯': 'BY',
+    '克罗地亚': 'HR', '塞尔维亚': 'RS', '斯洛伐克': 'SK', '斯洛文尼亚': 'SI',
+    '爱沙尼亚': 'EE', '立陶宛': 'LT', '立宛': 'LT', '冰岛': 'IS', '卢森堡': 'LU',
+    '马耳他': 'MT', '塞浦路斯': 'CY',
+    '文莱': 'BN', '东帝汶': 'TL', '阿富汗': 'AF', '不丹': 'BT',
+    '马尔代夫': 'MV', '塔吉克斯坦': 'TJ', '土库曼斯坦': 'TM', '乌兹别克斯坦': 'UZ',
+    '叙利亚': 'SY', '伊拉克': 'IQ', '黎巴嫩': 'LB', '约旦': 'JO',
+    '也门': 'YE', '巴林': 'BH', '巴勒斯坦': 'PS', '朝鲜': 'KP',
+    '委内瑞拉': 'VE', '厄瓜多尔': 'EC', '玻利维亚': 'BO', '巴拉圭': 'PY',
+    '乌拉圭': 'UY', '圭亚那': 'GY', '苏里南': 'SR', '巴拿马': 'PA',
+    '哥斯达黎加': 'CR', '尼加拉瓜': 'NI', '洪都拉斯': 'HN', '萨尔瓦多': 'SV',
+    '危地马拉': 'GT', '伯利兹': 'BZ', '古巴': 'CU', '海地': 'HT',
+    '牙买加': 'JM', '波多黎各': 'PR', '巴哈马': 'BS',
+    '特立尼达和多巴哥': 'TT', '巴巴多斯': 'BB',
+    '波黑': 'BA', '黑山': 'ME', '北马其顿': 'MK', '马其顿': 'MK',
 };
+
+const REGION_CODE_ALIASES: Record<string, string> = { 'UK': 'GB' };
+
+function aliasRegionCode(upper: string): string {
+    return REGION_CODE_ALIASES[upper] || upper;
+}
+
+/** 拆出开头的国旗 emoji（如 🇸🇬 / 🇭🇰）：返回国家码与后面的剩余文本，
+ *  兼容远程清单常见的 `🇸🇬新加坡`、`🇭🇰中国香港` 组合标签。 */
+function splitLeadingFlagEmoji(tag: string): { cc: string; rest: string } | undefined {
+    const chars = [...tag];
+    if (chars.length < 2) return undefined;
+    const first = chars[0].codePointAt(0) ?? 0;
+    const second = chars[1].codePointAt(0) ?? 0;
+    if (first < 0x1F1E6 || first > 0x1F1FF || second < 0x1F1E6 || second > 0x1F1FF) return undefined;
+    return {
+        cc: String.fromCharCode(65 + first - 0x1F1E6, 65 + second - 0x1F1E6),
+        rest: chars.slice(2).join('').trim()
+    };
+}
+
+/** Country code → canonical region code (unknown 2-letter codes pass through) */
+function countryCodeToRegion(cc: string): string | undefined {
+    if (!cc) return undefined;
+    const upper = cc.toUpperCase();
+    if (COUNTRY_TO_REGION[upper]) return COUNTRY_TO_REGION[upper];
+    if (ALL_REGIONS.includes(upper)) return upper;
+    return /^[A-Z]{2}$/.test(upper) ? upper : undefined;
+}
+
+/** 地区标签的「原始国家/地区标识」（不经过 COUNTRY_TO_REGION 的归并映射）。
+ *  支持纯国旗 emoji、中文名、代码，以及国旗 + 中文名/代码组合（如 🇸🇬新加坡、🇺🇸 US）。
+ *  例：🇨🇳 CN / 中国 → CN，🇭🇰中国香港 → HK，SG → SG。 */
+function resolveRegionIdentity(tag: string): string | undefined {
+    if (!tag) return undefined;
+    const trimmed = tag.trim();
+    if (!trimmed) return undefined;
+
+    const flag = splitLeadingFlagEmoji(trimmed);
+    if (flag) {
+        if (flag.rest) {
+            const restCn = CN_NAME_TO_COUNTRY[flag.rest];
+            if (restCn) return restCn;
+            const restCode = aliasRegionCode(flag.rest.toUpperCase());
+            if (COUNTRY_TO_REGION[restCode] || ALL_REGIONS.includes(restCode) || /^[A-Z]{2}$/.test(restCode)) {
+                return restCode;
+            }
+        }
+        return flag.cc;
+    }
+
+    const cnCC = CN_NAME_TO_COUNTRY[trimmed];
+    if (cnCC) return cnCC;
+
+    return aliasRegionCode(trimmed.toUpperCase());
+}
+
+/** 统一地区标签解析。strict=true 仅接受真实地区标签（`#` 锚定用，避免普通备注被当成地区）；
+ *  strict=false 保留宽松回退（`@` 锚定沿用未知后缀码原样返回的语义）。 */
+function normalizeTagToRegion(tag: string, strict: boolean): string | undefined {
+    if (!tag) return undefined;
+    const trimmed = tag.trim();
+    if (!trimmed) return undefined;
+
+    // 1. Emoji flag（含 🇸🇬新加坡 / 🇺🇸 US 组合标签）→ 国家码 → 地区码
+    const flag = splitLeadingFlagEmoji(trimmed);
+    if (flag) return countryCodeToRegion(resolveRegionIdentity(trimmed) || flag.cc);
+
+    // 2. Chinese name → 国家码 → 地区码
+    const cnCC = CN_NAME_TO_COUNTRY[trimmed];
+    if (cnCC) return countryCodeToRegion(cnCC);
+
+    // 3. 大写国家码或别名（如 UK → GB）；`@GL` 走 COUNTRY_TO_REGION，
+    //    大小写不敏感（这里先 toUpperCase，@gl/@Gl/@GL 一律归一成 GL）
+    const code = aliasRegionCode(trimmed.toUpperCase());
+    if (COUNTRY_TO_REGION[code]) return COUNTRY_TO_REGION[code];
+    if (ALL_REGIONS.includes(code)) return code;
+    if (/^[A-Z]{2}$/.test(code)) return countryCodeToRegion(code);
+    if (code === 'CF') return code;
+    if (strict) return undefined;
+    // 宽松：未知后缀码原样返回（支持 Oracle/DigitalOcean/Vultr/Multacom 等云厂商码）
+    return code;
+}
 
 /** Normalize a region tag (emoji flag, Chinese name, uppercase code, alias)
  *  to a canonical ALL_REGIONS-compatible region code.
  *  Returns the ALL_REGIONS code, or undefined if unrecognized. */
 export function normalizeRegionTag(tag: string): string | undefined {
-    if (!tag) return undefined;
-    const trimmed = tag.trim();
+    return normalizeTagToRegion(tag, false);
+}
 
-    // 1. Emoji flag → country code → ALL_REGIONS code
-    const emojiCC = EMOJI_TO_COUNTRY[trimmed];
-    if (emojiCC) return COUNTRY_TO_REGION[emojiCC] || (ALL_REGIONS.includes(emojiCC) ? emojiCC : undefined);
-
-    // 2. Chinese name → country code → ALL_REGIONS code
-    const cnCC = CN_NAME_TO_COUNTRY[trimmed];
-    if (cnCC) return COUNTRY_TO_REGION[cnCC] || (ALL_REGIONS.includes(cnCC) ? cnCC : undefined);
-
-    // 3. Uppercase country code or alias (e.g. UK → GB)；`@GL` 走下面的 COUNTRY_TO_REGION，
-    //    大小写不敏感（这里先 toUpperCase，@gl/@Gl/@GL 一律归一成 GL）
-    const upper = trimmed.toUpperCase();
-    const alias: Record<string, string> = { 'UK': 'GB' };
-    const code = alias[upper] || upper;
-    if (COUNTRY_TO_REGION[code]) return COUNTRY_TO_REGION[code];
-    if (ALL_REGIONS.includes(code)) return code;
-    // 宽松：未知后缀码原样返回（支持 Oracle/DigitalOcean/Vultr/Multacom 等云厂商码）
-    return upper;
+/** 严格识别 `#` 后面的地区名：只接受真实地区标签（emoji 国旗、中文国家名、
+ *  已知地区码 / 两位国家码）。`#` 后面的其它文本不当作地区，避免远程清单里的
+ *  `#备注`（如 `#CF优选 12ms`）被误判成地区码；订阅节点备注走 entryName，不经过这里。 */
+function normalizeAnchorRegionTag(tag: string): string | undefined {
+    return normalizeTagToRegion(tag, true);
 }
 
 /** Map CF country code (ISO 3166-1 alpha-2) to proxy region.
@@ -1799,8 +2016,16 @@ export function getRegionPriorityList(region: string): string[] {
 }
 
 /** Parse "host:port@REGION[#name]" or "host:port[#region-tag name]" entry into components.
- *  Region tag supports: emoji flag (🇸🇬), Chinese name (新加坡), uppercase code (SG). */
-export function parseProxyIPWithRegion(entry: string): { host: string; port: number; region?: string } {
+ *  Region tag supports both `@` and `#` anchors, with emoji flag (🇸🇬),
+ *  Chinese name (新加坡), or country code (SG / us / Gb / DE). */
+interface ParsedProxyIPWithRegion {
+    host: string;
+    port: number;
+    region?: string;
+    identity?: string;
+}
+
+function parseProxyIPWithRegionDetailed(entry: string): ParsedProxyIPWithRegion {
     const hashIdx = entry.indexOf('#');
     const clean = hashIdx >= 0 ? entry.slice(0, hashIdx).trim() : entry.trim();
     const comment = hashIdx >= 0 ? entry.slice(hashIdx + 1).trim() : '';
@@ -1809,25 +2034,39 @@ export function parseProxyIPWithRegion(entry: string): { host: string; port: num
     const atIdx = clean.lastIndexOf('@');
     if (atIdx !== -1) {
         const addressPart = clean.slice(0, atIdx).trim();
-        const region = normalizeRegionTag(clean.slice(atIdx + 1));
+        const atTag = clean.slice(atIdx + 1);
+        const region = normalizeRegionTag(atTag);
         if (region) {
             const { host, port } = parseHostPort(addressPart, true);
-            return { host, port, region };
+            return { host, port, region, identity: resolveRegionIdentity(atTag) || region };
         }
     }
 
-    // Fallback: try to extract region from #name part (full text or first token)
+    // # 锚定：从 # 后缀提取地区（整段或首个 token）；仅识别真实地区标签，
+    // 避免远程清单尾部非地区文本被当成地区码。
     if (comment) {
-        const regionFromComment = normalizeRegionTag(comment)
-            || normalizeRegionTag(comment.split(/\s+/)[0]);
-        if (regionFromComment) {
-            const { host, port } = parseHostPort(clean, true);
-            return { host, port, region: regionFromComment };
+        const candidates = [comment, comment.split(/[\s#]+/)[0]];
+        for (const candidate of candidates) {
+            const regionFromComment = normalizeAnchorRegionTag(candidate);
+            if (regionFromComment) {
+                const { host, port } = parseHostPort(clean, true);
+                return {
+                    host,
+                    port,
+                    region: regionFromComment,
+                    identity: resolveRegionIdentity(candidate) || regionFromComment
+                };
+            }
         }
     }
 
     const { host, port } = parseHostPort(clean, true);
     return { host, port };
+}
+
+export function parseProxyIPWithRegion(entry: string): { host: string; port: number; region?: string } {
+    const { host, port, region } = parseProxyIPWithRegionDetailed(entry);
+    return region ? { host, port, region } : { host, port };
 }
 
 /** 去掉 `#name` 注释、首尾空白与 `@REGION` 标签，返回纯地址部分（不校验 host 合法性）。
@@ -2547,25 +2786,32 @@ export function getOfficialDirectAddress(): string {
 let proxyIpRoundRobin = 0;
 const RR_MOD = 1000003; // 大素数，防止游标在长生命周期 isolate 中无限增长
 
-/** Pick a proxy IP from the list, preferring those matching the worker's region.
- *  同区域存在多个候选时采用轮询（round-robin），不再永远取 matches[0]。
- *  对齐 cfnew：空列表 → 官方直连。 */
-export function selectProxyIPByRegion(proxyIPs: string[], workerRegion: string): string | undefined {
-    // 对齐 cfnew 获取值备用地址：备用地址列表为空时走官方直连
-    if (proxyIPs.length === 0) return getOfficialDirectAddress();
+/** 选出与指定地区匹配的**全部**反代池条目（保持原顺序）。
+ *  规则与单条选择共用：优先按原始国家/地区标识精确匹配；再按归并后的地区及邻接优先级；
+ *  列表完全不带地区标签时原样返回全部条目。 */
+export function selectProxyIPsByRegion(proxyIPs: string[], workerRegion: string): string[] {
+    if (proxyIPs.length === 0) return [];
     const region = countryToRegion(workerRegion);
-
     const parsed = proxyIPs.map(ip => ({
         entry: ip,
-        parsed: parseProxyIPWithRegion(ip)
+        parsed: parseProxyIPWithRegionDetailed(ip)
     }));
 
     const tagged = parsed.filter(p => p.parsed.region);
-    if (tagged.length === 0) {
-        // 无地区标签：在所有 IP 间轮询
-        const idx = proxyIpRoundRobin % proxyIPs.length;
-        proxyIpRoundRobin = (proxyIpRoundRobin + 1) % RR_MOD;
-        return proxyIPs[idx];
+    if (tagged.length === 0) return [...proxyIPs];
+
+    // 多地区清单精确匹配：优先按原始国家/地区标识命中（CN / AU / IT 等虽然会被
+    // COUNTRY_TO_REGION 归并到 SG / DE，但指定 SG 时应优先选真正的 SG 条目）。
+    const targetIdentity = resolveRegionIdentity(workerRegion);
+    if (targetIdentity) {
+        const exactMatches = tagged.filter(p => p.parsed.identity === targetIdentity);
+        if (exactMatches.length > 0) return exactMatches.map(p => p.entry);
+
+        // 指定地区无精确命中：优先按同洲邻居国家重新匹配（保持清单原顺序）。
+        for (const neighbor of getRegionNeighborIdentities(targetIdentity)) {
+            const matches = tagged.filter(p => p.parsed.identity === neighbor);
+            if (matches.length > 0) return matches.map(p => p.entry);
+        }
     }
 
     const priorityRegions = getRegionPriorityList(region);
@@ -2573,17 +2819,25 @@ export function selectProxyIPByRegion(proxyIPs: string[], workerRegion: string):
     for (const targetRegion of priorityRegions) {
         const matches = tagged.filter(p => p.parsed.region === targetRegion);
         if (matches.length > 0) {
-            // 同区域轮询，避免永远命中第一个（可能已失效）的 IP
-            const idx = proxyIpRoundRobin % matches.length;
-            proxyIpRoundRobin = (proxyIpRoundRobin + 1) % RR_MOD;
-            return matches[idx].entry;
+            return matches.map(p => p.entry);
         }
     }
 
     // fallback：在所有带标签 IP 间轮询
-    const idx = proxyIpRoundRobin % tagged.length;
+    return tagged.map(p => p.entry);
+}
+
+/** Pick a proxy IP from the list, preferring those matching the worker's region.
+ *  同区域存在多个候选时采用轮询（round-robin），不再永远取 matches[0]。
+ *  对齐 cfnew：空列表 → 官方直连。 */
+export function selectProxyIPByRegion(proxyIPs: string[], workerRegion: string): string | undefined {
+    // 对齐 cfnew 获取值备用地址：备用地址列表为空时走官方直连
+    if (proxyIPs.length === 0) return getOfficialDirectAddress();
+    const matches = selectProxyIPsByRegion(proxyIPs, workerRegion);
+    if (matches.length === 0) return undefined;
+    const idx = proxyIpRoundRobin % matches.length;
     proxyIpRoundRobin = (proxyIpRoundRobin + 1) % RR_MOD;
-    return tagged[idx].entry;
+    return matches[idx];
 }
 
 // ── 目标是否为 Cloudflare 承载（出站模式「目标识别式」首跳决策用） ──

@@ -159,7 +159,7 @@ async function connectWithRaceDial(
     }
 
     // 2. 构建 IP 池输入：纯 IP/IP:port 直接入池轮询，域名（自动地区/指定地区）解析其 IP 入池
-    //    地区匹配已在 handlers.ts 收敛为匹配的 @ 后缀码域名（panelIPs=[selected]），
+    //    地区匹配已在 ws-runtime 收敛为匹配地区的全部条目（panelIPs=[...matched]），
     //    此处直接全列表作为池输入（对齐 edgetunnel 解析地址端口语义）
     //    每项先 stripRegionTag 去 @REGION 标签（parseHostPort 不识别 @ 后缀）
     const poolInput: string[] = proxyIPs.map(e => stripRegionTag(e));
