@@ -56,7 +56,8 @@ await bundleUtils({
     outFile: BUNDLE_PATH,
     names: ['resolveUrlEntries', 'parseProxyIPWithRegion', 'selectProxyIPByRegion', 'normalizeRegionTag']
 });
-const utils = await (isolateLoader(BUNDLE_PATH))();
+const loadUtilsModule = isolateLoader(BUNDLE_PATH);
+const utils = await loadUtilsModule();
 
 const URL_ENTRY = 'https://proxy.example.cn/api/nodes?region=SG&limit=15&format={ip}:{port}@{region}';
 const resolved = await utils.resolveUrlEntries([URL_ENTRY]);
@@ -129,6 +130,79 @@ await checkAsync('裸地址仍按逗号拆（`1.1.1.1,8.8.8.8` → 两条，不�
     if (fetchedUrls.length !== 0) throw new Error(`不该发请求：${fetchedUrls.join(' | ')}`);
     if (list.join(',') !== '1.1.1.1,8.8.8.8') throw new Error(list.join(' | '));
 });
+
+// ── 远程清单缓存：isolate L1 + Cache API L2（与反代池解析相同的两级缓存）＋ 并发单飞 + 失败退避 ──
+class FakeCache {
+    constructor() { this.store = new Map(); }
+    async match(req) {
+        const entry = this.store.get(req.url);
+        return entry ? new Response(entry.body, { headers: entry.headers }) : undefined;
+    }
+    async put(req, res) {
+        this.store.set(req.url, { body: await res.text(), headers: Object.fromEntries(res.headers) });
+    }
+}
+const cache = new FakeCache();
+const previousHttpConfig = globalThis.httpConfig;
+const previousCaches = globalThis.caches;
+globalThis.httpConfig = { ...globalThis.httpConfig, hostName: 'panel.example.com' };
+globalThis.caches = { default: cache };
+const CACHE_URL = 'https://proxy.example.cn/cache-test';
+
+try {
+    await checkAsync('首次解析远程 URL：抓取一次并写入 L2 Cache API', async () => {
+        fetchedUrls.length = 0;
+        const lines = await utils.resolveUrlEntries([CACHE_URL]);
+        if (fetchedUrls.length !== 1) throw new Error(`fetch 次数=${fetchedUrls.length}`);
+        if (cache.store.size === 0) throw new Error('Cache API 未写入缓存');
+        if (lines.length !== 5) throw new Error(`解析条数=${lines.length}`);
+    });
+
+    await checkAsync('同 isolate 10 分钟内再次解析：命中 L1 内存缓存，不再访问远程', async () => {
+        fetchedUrls.length = 0;
+        const lines = await utils.resolveUrlEntries([CACHE_URL]);
+        if (fetchedUrls.length !== 0) throw new Error(`不应再访问远程：${fetchedUrls.join(' | ')}`);
+        if (lines.length !== 5) throw new Error(`解析条数=${lines.length}`);
+    });
+
+    await checkAsync('新 isolate 命中 L2 Cache API：不再访问远程', async () => {
+        fetchedUrls.length = 0;
+        const utilsFresh = await loadUtilsModule();
+        const lines = await utilsFresh.resolveUrlEntries([CACHE_URL]);
+        if (fetchedUrls.length !== 0) throw new Error(`L2 命中后仍访问远程：${fetchedUrls.join(' | ')}`);
+        if (lines.length !== 5) throw new Error(`解析条数=${lines.length}`);
+    });
+
+    await checkAsync('同 URL 并发解析走单飞：只访问远程一次', async () => {
+        const CONCURRENT_URL = 'https://proxy.example.cn/cache-concurrent';
+        fetchedUrls.length = 0;
+        const results = await Promise.all(
+            Array.from({ length: 6 }, () => utils.resolveUrlEntries([CONCURRENT_URL]))
+        );
+        if (fetchedUrls.length !== 1) throw new Error(`并发抓取次数=${fetchedUrls.length}`);
+        if (!results.every((r) => r.length === 5)) throw new Error('并发结果条数不一致');
+    });
+
+    await checkAsync('远程失败短退避：不会每个请求都重复访问失效地址', async () => {
+        const FAIL_URL = 'https://proxy.example.cn/cache-fail';
+        const originalFetch = globalThis.fetch;
+        let attempts = 0;
+        globalThis.fetch = async () => {
+            attempts++;
+            return new Response('', { status: 503 });
+        };
+        try {
+            await utils.resolveUrlEntries([FAIL_URL]);
+            await utils.resolveUrlEntries([FAIL_URL]);
+        } finally {
+            globalThis.fetch = originalFetch;
+        }
+        if (attempts !== 1) throw new Error(`失败重试次数=${attempts}（退避期内应保持 1 次）`);
+    });
+} finally {
+    globalThis.httpConfig = previousHttpConfig;
+    globalThis.caches = previousCaches;
+}
 
 out('');
 if (failures) {

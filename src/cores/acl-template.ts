@@ -18,7 +18,7 @@ import type {
     RuleProvider,
 } from '#types/clash';
 import type { RoutingRule, RuleSet, Selector as SbSelector, URLTest as SbUrlTest } from '#types/sing-box';
-import { fetchWithTimeout } from '@common';
+import { fetchWithTimeout, readCacheApiJson, writeCacheApiJson } from '@common';
 import { DEFAULT_ACL_TEMPLATE_URL } from '../common/defaults';
 
 /**
@@ -53,7 +53,10 @@ export interface ParsedTemplate {
     proxyGroups: ParsedProxyGroup[];
 }
 
-const iniTemplateCache = new Map<string, ParsedTemplate | null>();
+const iniTemplateCache = new Map<string, ParsedTemplate>();
+/** ACL 模板二级缓存（Cache API，同一 PoP 内跨 isolate 共享）：10 分钟 TTL，换模板后最多 10 分钟生效 */
+const ACL_TEMPLATE_CACHE_API_PATH = '/__bpb_acl_template_cache/v1/';
+const ACL_TEMPLATE_CACHE_TTL_MS = 10 * 60 * 1000;
 const PROVIDER_PREFIX = 'provider_';
 
 /**
@@ -257,12 +260,26 @@ export async function fetchAclTemplate(configUrl: string): Promise<ParsedTemplat
     if (!configUrl) return null;
     if (iniTemplateCache.has(configUrl)) return iniTemplateCache.get(configUrl)!;
 
+    // 二级缓存：Cache API（同 PoP 跨 isolate）；失败/null 不写缓存
+    const cached = await readCacheApiJson<{ time?: unknown; template?: unknown }>(ACL_TEMPLATE_CACHE_API_PATH, configUrl);
+    if (cached && typeof cached.time === 'number' && Date.now() - cached.time < ACL_TEMPLATE_CACHE_TTL_MS
+        && cached.template && typeof cached.template === 'object'
+        && Array.isArray((cached.template as ParsedTemplate).rulesets)
+        && Array.isArray((cached.template as ParsedTemplate).proxyGroups)) {
+        const parsed = cached.template as ParsedTemplate;
+        iniTemplateCache.set(configUrl, parsed);
+        return parsed;
+    }
+
     try {
         const res = await fetchWithTimeout(configUrl, {}, 6000);
         if (!res.ok) return null;
         const text = await res.text();
         const parsed = parseIniTemplateText(text);
+        if (!parsed) return null;
         iniTemplateCache.set(configUrl, parsed);
+        void writeCacheApiJson(ACL_TEMPLATE_CACHE_API_PATH, configUrl,
+            { time: Date.now(), template: parsed }, ACL_TEMPLATE_CACHE_TTL_MS / 1000);
         return parsed;
     } catch (e: any) {
         console.warn('[ACL Config] Fetch ini template error:', e?.message || e);

@@ -61,7 +61,7 @@ export function normalizeOfficialIP(entry: string): string {
 export async function resolveProxyPoolSource(
     env: Env
 ): Promise<{ entries: string[]; source: 'panel' | 'env' | 'builtin' }> {
-    const panelIPs = await resolveUrlEntries(globalThis.settings.proxyIPs || [], env);
+    const panelIPs = await resolveUrlEntries(globalThis.settings.proxyIPs || []);
     if (panelIPs.length > 0) return { entries: panelIPs, source: 'panel' };
 
     const envProxyIP = String((env as any)?.PROXY_IP || '').trim();

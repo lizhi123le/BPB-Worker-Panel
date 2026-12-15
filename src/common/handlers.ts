@@ -177,8 +177,8 @@ export async function handleSubscriptions(request: Request, env: Env): Promise<R
     await setSettings(request, env);
     // 仅在拉取订阅时解析 cleanIPs / customCdnAddrs 的 URL 并写入 KV 缓存；
     // 前端设置只保存 URL 本身，不展示解析后的地址
-    globalThis.settings.cleanIPs = await resolveUrlEntries(globalThis.settings.cleanIPs || [], env);
-    globalThis.settings.customCdnAddrs = await resolveUrlEntries(globalThis.settings.customCdnAddrs || [], env);
+    globalThis.settings.cleanIPs = await resolveUrlEntries(globalThis.settings.cleanIPs || []);
+    globalThis.settings.customCdnAddrs = await resolveUrlEntries(globalThis.settings.customCdnAddrs || []);
     const {
         globalConfig: { pathName },
         httpConfig: { client, subPath }
@@ -560,7 +560,7 @@ async function poolProbe(request: Request, env: Env): Promise<Response> {
             source = 'custom';
             // 远程清单与裸地址走同一条解析：resolveUrlEntries 按行展开 http(s) 条目，
             // 其余原样保留（并按 host:port 去重）。抓取失败会沿用上次结果，不会让整张表凭空清空。
-            const resolved = await resolveUrlEntries(parseProbeInput(customIPs), env);
+            const resolved = await resolveUrlEntries(parseProbeInput(customIPs));
             ({ entries, requested } = toProbeEntries(resolved));
         } else if (pool === 'proxy') {
             // 来源链与 WS 出站推导共用一份（面板 > env PROXY_IP > 内置反代池），见 resolveProxyPoolSource。

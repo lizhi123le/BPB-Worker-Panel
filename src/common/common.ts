@@ -8,6 +8,67 @@ export enum HttpStatus {
     INTERNAL_SERVER_ERROR = 500
 }
 
+/** 通用 Cache API 目标：用 Worker 自己的 host 拼 Key，保证落在本 zone 的 Cache 里。
+ *  Cache API 不可用（Node / smoke 环境）或拿不到 host 时返回 null → 调用方跳过二级缓存。 */
+export function cacheApiTarget(pathPrefix: string, cacheKey: string): { cache: Cache; request: Request } | null {
+    const cache = (globalThis as { caches?: { default?: Cache } }).caches?.default;
+    const host = globalThis.httpConfig?.hostName;
+    if (!cache || !host) return null;
+    return { cache, request: new Request(`https://${host}${pathPrefix}${encodeURIComponent(cacheKey)}`) };
+}
+
+/** 读 Cache API 原始响应：未命中或任何异常返回 null（调用方继续走下游缓存/抓取）。 */
+export async function readCacheApiResponse(pathPrefix: string, cacheKey: string): Promise<Response | null> {
+    try {
+        const target = cacheApiTarget(pathPrefix, cacheKey);
+        if (!target) return null;
+        return (await target.cache.match(target.request)) ?? null;
+    } catch {
+        return null;
+    }
+}
+
+/** 写 Cache API 原始响应：尽力而为，失败静默忽略（不影响调用方主流程）。 */
+export async function writeCacheApiResponse(pathPrefix: string, cacheKey: string, response: Response): Promise<void> {
+    try {
+        const target = cacheApiTarget(pathPrefix, cacheKey);
+        if (!target) return;
+        await target.cache.put(target.request, response);
+    } catch {
+        // 二级缓存写失败只影响下一个 isolate 的命中率
+    }
+}
+
+/** 读 Cache API JSON：未命中 / 解析失败 / 任意异常返回 null。 */
+export async function readCacheApiJson<T>(pathPrefix: string, cacheKey: string): Promise<T | null> {
+    const hit = await readCacheApiResponse(pathPrefix, cacheKey);
+    if (!hit) return null;
+    try {
+        return await hit.json() as T;
+    } catch {
+        return null;
+    }
+}
+
+/** 写 Cache API JSON：尽力而为；Cache-Control 只是让 Cache API 保留条目，新鲜度由调用方按体内时间戳校验。 */
+export async function writeCacheApiJson(
+    pathPrefix: string,
+    cacheKey: string,
+    value: unknown,
+    maxAgeSec: number
+): Promise<void> {
+    try {
+        await writeCacheApiResponse(pathPrefix, cacheKey, new Response(JSON.stringify(value), {
+            headers: {
+                'content-type': 'application/json',
+                'cache-control': `public, max-age=${Math.max(1, Math.round(maxAgeSec))}`
+            }
+        }));
+    } catch {
+        // 同上：写失败不影响主流程
+    }
+}
+
 /** 建连器缺失只报警一次（模块级 isolate 生命周期），别让每个候选/每条连接各刷一行 */
 let warnedMissingConnector = false;
 
@@ -474,5 +535,4 @@ const ACCEPT_LANGUAGE_POOL = [
 export function randomAcceptLanguage(): string {
     return ACCEPT_LANGUAGE_POOL[Math.floor(Math.random() * ACCEPT_LANGUAGE_POOL.length)];
 }
-
 

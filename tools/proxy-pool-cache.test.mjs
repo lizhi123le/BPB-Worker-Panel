@@ -44,16 +44,19 @@ const EXPECT_IPS = asSet(IPV4.map((ip) => [ip, 443]));
 
 // ── 假 Cache API：只做「按 URL 存取」，读时返回全新的 Response（Response body 只能读一次）──
 class FakeCache {
-    constructor() { this.store = new Map(); this.puts = 0; }
+    constructor() { this.store = new Map(); this.puts = 0; this.putUrls = []; }
     async match(req) {
         const entry = this.store.get(req.url);
         return entry ? new Response(entry.body, { headers: entry.headers }) : undefined;
     }
     async put(req, res) {
         this.puts++;
+        this.putUrls.push(req.url);
         this.store.set(req.url, { body: await res.text(), headers: Object.fromEntries(res.headers) });
     }
 }
+/** 只统计反代池自己的二级缓存写入（DoH 应答缓存现在也有独立 Cache API 层，同用 caches.default） */
+const poolCachePuts = (c) => c.putUrls.filter((u) => u.includes('/__bpb_pool_cache/')).length;
 
 // ── 假 DoH：只认 A 记录，AAAA 恒空；可按场景切「空结果」与延迟 ──
 /** 二级缓存写入现在是「不 await」（不落在首包关键路径上），要断言/篡改缓存内容前必须先让
@@ -101,7 +104,7 @@ async function main() {
     const poolA = await a(PROXY, TARGET, '');
     check('首次解析返回完整池', () => assert.deepStrictEqual(asSet(poolA), EXPECT_IPS));
     check('首次解析确实打了 DoH', () => assert.ok(fetchCount > 0));
-    check('首次解析写入了二级缓存', () => assert.strictEqual(cache.puts, 1));
+    check('首次解析写入了二级缓存', () => assert.strictEqual(poolCachePuts(cache), 1));
     const fetchAfterFirst = fetchCount;
 
     // 2) 换一个 isolate（新模块、空 L1）→ 应该命中二级缓存，不再打 DoH
@@ -247,7 +250,7 @@ async function main() {
     check('单飞：6 条并发结果完全一致', () => {
         for (const r of sfResults) assert.deepStrictEqual(asSet(r), EXPECT_IPS);
     });
-    check('单飞：只写了一次二级缓存', () => assert.strictEqual(sfCache.puts, 1));
+    check('单飞：只写了一次二级缓存', () => assert.strictEqual(poolCachePuts(sfCache), 1));
 
     // 14) 单飞按 key（= proxyIP）隔离：同时刻两个不同池各自解析（2 次解析 = 8 次 DoH）
     globalThis.caches = { default: new FakeCache() };

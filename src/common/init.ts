@@ -134,8 +134,15 @@ export const DEFAULT_HTTPS_PORTS: number[] = PORTS.https;
 export const DEFAULT_FALLBACK_DOMAIN = 'www.hcaptcha.com';
 
 export function init(request: Request, env: Env) {
-    const { pathname } = new URL(request.url);
+    const requestUrl = new URL(request.url);
+    const { pathname } = requestUrl;
     const { UUID, TR_PASS, DOH_URL } = env;
+    // WS/XHTTP 分支不经过 initHttp，但 Cache API 二级缓存（反代池/DoH/地址清单/伪装）
+    // 需要当前请求的 host 来生成同 zone 的缓存键；这里先补齐 hostName，HTTP 分支随后由 initHttp 写全量。
+    (globalThis as any).httpConfig = {
+        ...(globalThis as any).httpConfig,
+        hostName: requestUrl.hostname
+    };
 
     // 伪装页环境变量对齐 cfnew：homepage / HOMEPAGE / URL 优先，FALLBACK 兼容保留
     // R-11：出厂默认值改由 DEFAULT_FALLBACK_DOMAIN 提供（单一来源；残留的第二份实现见该常量注释）

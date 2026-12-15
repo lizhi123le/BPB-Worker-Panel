@@ -8,7 +8,11 @@ import {
     randomAcceptLanguage,
     copySafeOutboundHeaders,
     crossRequestSingleFlight,
-    createSignatureGate
+    createSignatureGate,
+    readCacheApiJson,
+    writeCacheApiJson,
+    readCacheApiResponse,
+    writeCacheApiResponse
 } from "@common";
 // S-03：客户端 IP 的唯一取用点（含形态校验；本文件用它作令牌桶的每 IP 键）
 import { clientIp } from './client-ip';
@@ -354,6 +358,10 @@ const maskHomeCache = new Map<string, CacheEntry>();
 const maskImageCache = new Map<string, ImageCacheEntry>();
 let maskHomeCacheBytes = 0;
 let maskImageCacheBytes = 0;
+const MASK_HOME_CACHE_API_PATH = '/__bpb_mask_home_cache/v1/';
+const MASK_IMAGE_CACHE_API_PATH = '/__bpb_mask_image_cache/v1/';
+const MASK_IMAGE_CACHE_API_TTL_MS = 60 * 60 * 1000;
+const MASK_IMAGE_FAIL_CACHE_API_PATH = '/__bpb_mask_image_fail/v1/';
 
 const SAFE_PROXY_HEADERS = new Set([
     'content-type', 'content-length', 'content-encoding', 'transfer-encoding',
@@ -916,6 +924,42 @@ function cacheImageEntry(url: string, entry: ImageCacheEntry, budget: BudgetConf
 /** 可缓冲的图片上限：≥它或长度未知 → 流式直传（与既有行为一致） */
 const MASK_IMAGE_MAX_BUFFER = 2 * 1024 * 1024;
 
+/** 二级缓存（Cache API）：图片字节 + 元数据；TTL 与图片 Cache-Control（1h）同量级。 */
+async function readImageCacheApi(url: string): Promise<ImageCacheEntry | null> {
+    const hit = await readCacheApiResponse(MASK_IMAGE_CACHE_API_PATH, url);
+    if (!hit) return null;
+    try {
+        const status = Number(hit.headers.get('x-bpb-status'));
+        const time = Number(hit.headers.get('x-bpb-time'));
+        const etag = hit.headers.get('x-bpb-etag') || '';
+        const contentType = hit.headers.get('content-type') || 'image/jpeg';
+        if (!Number.isFinite(status) || status < 200 || status > 599) return null;
+        if (!Number.isFinite(time) || !etag || Date.now() - time >= MASK_IMAGE_CACHE_API_TTL_MS) return null;
+        const body = await hit.arrayBuffer();
+        if (body.byteLength === 0 || body.byteLength > MASK_IMAGE_MAX_BUFFER) return null;
+        return { body, status, contentType, time, bytes: body.byteLength, etag };
+    } catch {
+        return null;
+    }
+}
+
+/** 写图片二级缓存：单张超过现有字节预算/缓冲上限时不写，延续原有预算约束。 */
+async function writeImageCacheApi(url: string, entry: ImageCacheEntry, budget: BudgetConfig): Promise<void> {
+    if (entry.bytes <= 0 || entry.bytes > MASK_IMAGE_MAX_BUFFER || entry.bytes > budget.imgCacheBytes) return;
+    try {
+        const headers = new Headers({
+            'content-type': entry.contentType || 'image/jpeg',
+            'cache-control': `public, max-age=${Math.round(MASK_IMAGE_CACHE_API_TTL_MS / 1000)}`,
+            'x-bpb-status': String(entry.status),
+            'x-bpb-time': String(entry.time),
+            'x-bpb-etag': entry.etag,
+        });
+        await writeCacheApiResponse(MASK_IMAGE_CACHE_API_PATH, url, new Response(entry.body, { status: entry.status, headers }));
+    } catch {
+        // 构造/写入失败一律忽略（L2 是尽力而为）
+    }
+}
+
 /** 图片缓存命中则返回条目（不发任何网络请求）；结构不认识一律当未命中 */
 function peekImageBytes(maskURL: URL): ImageCacheEntry | null {
     const hit = maskImageCache.get(maskURL.href);
@@ -958,6 +1002,11 @@ const IMAGE_FAIL_CACHE_MAX = 64;
 /** url → 失效时刻（毫秒）。有界 FIFO，与图片字节缓存（maskImageCache）分开计账。 */
 const maskImageFailCache = new Map<string, number>();
 
+async function readImageFailCacheApi(url: string): Promise<number | null> {
+    const body = await readCacheApiJson<{ until?: unknown }>(MASK_IMAGE_FAIL_CACHE_API_PATH, url);
+    return typeof body?.until === 'number' && Number.isFinite(body.until) ? body.until : null;
+}
+
 function isImageFailCached(url: string): boolean {
     const until = maskImageFailCache.get(url);
     if (until === undefined) return false;
@@ -966,11 +1015,17 @@ function isImageFailCached(url: string): boolean {
     return false;
 }
 
-function cacheImageFail(url: string): void {
+function setLocalImageFail(url: string, until: number): void {
     // 先删再插：同一条失败被再次确认时按「最近失败」重新计时，而不是留在队列原位等淘汰
     maskImageFailCache.delete(url);
     evictOldest(maskImageFailCache, IMAGE_FAIL_CACHE_MAX - 1);
-    maskImageFailCache.set(url, Date.now() + IMAGE_FAIL_CACHE_TTL_MS);
+    maskImageFailCache.set(url, until);
+}
+
+function cacheImageFail(url: string): void {
+    const until = Date.now() + IMAGE_FAIL_CACHE_TTL_MS;
+    setLocalImageFail(url, until);
+    void writeCacheApiJson(MASK_IMAGE_FAIL_CACHE_API_PATH, url, { until }, IMAGE_FAIL_CACHE_TTL_MS / 1000);
 }
 
 /**
@@ -1007,6 +1062,18 @@ async function fetchImageLoad(maskURL: URL, budget: BudgetConfig): Promise<Image
             return isImageFailCached(url) ? { kind: 'failed' } : null;
         },
         async () => {
+            // L2 Cache API：图片字节（同 PoP 跨 isolate）
+            const apiCached = await readImageCacheApi(url);
+            if (apiCached) {
+                cacheImageEntry(url, apiCached, budget);
+                return { kind: 'bytes', body: apiCached.body, status: apiCached.status, contentType: apiCached.contentType, etag: apiCached.etag };
+            }
+            // L2 失败负缓存：30 秒内直接回本地页，避免重复取图
+            const apiFailUntil = await readImageFailCacheApi(url);
+            if (apiFailUntil !== null && Date.now() < apiFailUntil) {
+                setLocalImageFail(url, apiFailUntil);
+                return { kind: 'failed' };
+            }
             const headers = buildMaskedHeaders(new Headers(), maskURL);
             headers.set('Referer', maskURL.origin + '/');
             headers.set('Accept', 'image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8');
@@ -1020,14 +1087,16 @@ async function fetchImageLoad(maskURL: URL, budget: BudgetConfig): Promise<Image
                     const body = await withTimeout(resp.arrayBuffer(), 5000, '图片代理响应体读取');
                     const etag = imageContentEtag(body);
                     if (body.byteLength <= MASK_IMAGE_MAX_BUFFER) {
-                        cacheImageEntry(url, {
+                        const entry: ImageCacheEntry = {
                             body,
                             status: resp.status,
                             contentType,
                             time: Date.now(),
                             bytes: body.byteLength,
                             etag
-                        }, budget);
+                        };
+                        cacheImageEntry(url, entry, budget);
+                        void writeImageCacheApi(url, entry, budget);
                     }
                     return { kind: 'bytes', body, status: resp.status, contentType, etag };
                 }
@@ -1414,7 +1483,35 @@ function snapshotCacheHeaders(headers: Headers): [string, string][] {
  *
  * 单条超出总预算的正文直接不入缓存：一条就能吃光预算，留着只会把其他热点键挤走。
  */
-function cacheHomeEntry(key: string, entry: CacheEntry): void {
+/** 首页缓存 L2（Cache API）：只写通过 L1 预算检查的条目；TTL 5 分钟。 */
+async function readHomeCacheApi(cacheKey: string): Promise<CacheEntry | null> {
+    const body = await readCacheApiJson<Partial<CacheEntry>>(MASK_HOME_CACHE_API_PATH, cacheKey);
+    if (!body || typeof body.time !== 'number' || typeof body.body !== 'string'
+        || typeof body.status !== 'number' || body.status < 100 || body.status > 599
+        || typeof body.contentType !== 'string') return null;
+    if (Date.now() - body.time >= MASK_HOME_CACHE_TTL) return null;
+    const bytes = typeof body.bytes === 'number' && Number.isFinite(body.bytes) ? body.bytes : body.body.length;
+    const headers = Array.isArray(body.headers)
+        ? body.headers.filter((pair): pair is [string, string] =>
+            Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string')
+        : undefined;
+    return { body: body.body, status: body.status, contentType: body.contentType, time: body.time, bytes, headers };
+}
+
+async function writeHomeCacheApi(cacheKey: string, entry: CacheEntry): Promise<void> {
+    const size = entry.bytes ?? entry.body.length;
+    if (size > MASK_HOME_CACHE_MAX_BYTES) return;
+    await writeCacheApiJson(MASK_HOME_CACHE_API_PATH, cacheKey, {
+        body: entry.body,
+        status: entry.status,
+        contentType: entry.contentType,
+        time: entry.time,
+        bytes: entry.bytes,
+        headers: entry.headers,
+    }, MASK_HOME_CACHE_TTL / 1000);
+}
+
+function cacheHomeEntry(key: string, entry: CacheEntry, persistToL2 = false): void {
     const size = entry.bytes ?? 0;
     const prev = maskHomeCache.get(key);
     if (prev) {
@@ -1435,6 +1532,7 @@ function cacheHomeEntry(key: string, entry: CacheEntry): void {
 
     maskHomeCache.set(key, entry);
     maskHomeCacheBytes += size;
+    if (persistToL2) void writeHomeCacheApi(key, entry);
 }
 
 /**
@@ -1525,7 +1623,7 @@ function streamWithBudgetRewrite(
                     time: Date.now(),
                     bytes: collected.length,
                     headers: snapshotCacheHeaders(filtered)
-                });
+                }, true);
             }
         }
     });
@@ -1607,8 +1705,17 @@ export async function camouflageProxy(request: Request, env: any): Promise<Respo
     const cacheKey = `${request.method} ${reqURL.host} ${maskURL.origin}${reqURL.pathname}${normalizeCacheQuery(reqURL.search, env, reqURL.pathname)}`;
     // S-02：带噪声参数的请求完全绕过缓存（见 hasNoiseQuery）
     const skipCache = hasNoiseQuery(reqURL.search);
-    const cached = skipCache ? undefined : maskHomeCache.get(cacheKey);
-    if (cached && Date.now() - cached.time < MASK_HOME_CACHE_TTL) {
+    let cached = skipCache ? undefined : maskHomeCache.get(cacheKey);
+    if (cached && Date.now() - cached.time >= MASK_HOME_CACHE_TTL) cached = undefined;
+    // L2 Cache API（同 PoP 跨 isolate）：L1 未命中/过期时读取
+    if (!skipCache && !cached) {
+        const apiCached = await readHomeCacheApi(cacheKey);
+        if (apiCached) {
+            cacheHomeEntry(cacheKey, apiCached);
+            cached = apiCached;
+        }
+    }
+    if (cached) {
         // 命中即提升为「最近使用」，避免热点键在逐条淘汰时先被扔掉
         cacheHomeEntry(cacheKey, cached);
         // B-25：用写入时的完整安全头快照重建，只补 Content-Type 兜底。
@@ -1681,7 +1788,7 @@ export async function camouflageProxy(request: Request, env: any): Promise<Respo
                         time: Date.now(),
                         bytes: rewritten.length,
                         headers: snapshotCacheHeaders(filtered)
-                    });
+                    }, true);
                 }
                 return new Response(rewritten, { status: resp.status, headers: headersFinal });
             } catch (e) {

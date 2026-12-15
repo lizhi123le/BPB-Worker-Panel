@@ -1,4 +1,4 @@
-import { evictOldest, safeErrorMessage, crossRequestSingleFlight, createSignatureGate, envNumber, withTimeout, connectTCP } from "@common";
+import { evictOldest, safeErrorMessage, crossRequestSingleFlight, createSignatureGate, envNumber, withTimeout, connectTCP, cacheApiTarget, readCacheApiJson, writeCacheApiJson } from "@common";
 import { PUBLIC_PATH_POOL } from "../common/ratelimit";
 
 // ── H6：跨部署硬编码常量的 env 覆盖入口 ──
@@ -317,10 +317,58 @@ export function findNameForAddress(entries: string[], address: string, port?: nu
     return undefined;
 }
 
-// ── KV-backed TTL cache for URL resolution ──
+// ── 远程清单解析缓存：isolate 内存 + Cache API（同反代池的两级缓存结构） ──
 
 /** How long a cached URL resolution stays valid (10 minutes). Tune as needed. */
 const URL_RESOLVE_TTL = 10 * 60 * 1000;
+/** 缓存条目数上限，避免长生命周期 isolate 内无界增长 */
+const URL_RESOLVE_CACHE_MAX = 64;
+/** 远程抓取失败后的短退避：避免远程暂不可用时每个请求都重复抓取（仍沿用上次成功结果） */
+const URL_RESOLVE_RETRY_MS = 30 * 1000;
+/** 同 isolate 内同 URL 并发解析的等待参数（覆盖 10s 抓取超时） */
+const URL_RESOLVE_WAIT_TRIES = 110;
+const URL_RESOLVE_WAIT_DELAY_MS = 100;
+
+type UrlResolveCacheEntry = { ts: number; lines: string[]; retryAt?: number };
+/** 一级缓存（isolate 内 Map）：10 分钟内同 isolate 不再访问远程 */
+const _urlResolveCache = new Map<string, UrlResolveCacheEntry>();
+/** 同 URL 并发解析的单飞标记（只存标记，不跨请求共享 Promise） */
+const _urlResolveLoading = new Set<string>();
+
+function setUrlResolveCacheEntry(key: string, entry: UrlResolveCacheEntry): void {
+    _urlResolveCache.delete(key);
+    _urlResolveCache.set(key, entry);
+    evictOldest(_urlResolveCache, URL_RESOLVE_CACHE_MAX);
+}
+
+/** 返回当前可用的一级缓存结果：新鲜期内直接返回；失败退避期内沿用旧数据（或空结果）。 */
+function readUrlResolveCacheEntry(key: string): string[] | null {
+    const entry = _urlResolveCache.get(key);
+    if (!entry) return null;
+    const now = Date.now();
+    if (now - entry.ts < URL_RESOLVE_TTL) return entry.lines;
+    if (entry.retryAt !== undefined && now < entry.retryAt) return entry.lines;
+    return null;
+}
+
+// ── URL 清单缓存二级：Cache API（同一 PoP 内跨 isolate 共享，先于 KV 命中） ──
+const URL_CACHE_API_PATH = '/__bpb_url_cache/v1/';
+
+/** 读 Cache API 中的远程清单结果；未命中/过期/结构不符/异常一律返回 null（继续远程抓取）。 */
+async function readUrlResolveCacheApi(cacheKey: string): Promise<{ ts: number; lines: string[] } | null> {
+    const body = await readCacheApiJson<{ time?: unknown; lines?: unknown }>(URL_CACHE_API_PATH, cacheKey);
+    if (!body) return null;
+    const ts = body.time;
+    if (typeof ts !== 'number' || Date.now() - ts >= URL_RESOLVE_TTL) return null;
+    if (!Array.isArray(body.lines) || !body.lines.every((line: unknown) => typeof line === 'string')) return null;
+    return { ts, lines: body.lines as string[] };
+}
+
+/** 写 Cache API：只写非空结果，TTL 与一级缓存同口径；写失败静默忽略（尽力而为）。 */
+async function writeUrlResolveCacheApi(cacheKey: string, lines: string[], time: number): Promise<void> {
+    if (lines.length === 0) return;
+    await writeCacheApiJson(URL_CACHE_API_PATH, cacheKey, { time, lines }, URL_RESOLVE_TTL / 1000);
+}
 
 /** FNV-1a 32-bit hash → hex string (deterministic, collision-resistant enough for KV keys) */
 function fnv1aHash(str: string): string {
@@ -522,10 +570,10 @@ function encodeUrlForFetch(url: string): string {
 }
 
 /** 解析地址列表里的**远程清单**：`http(s)://…` 取回内容后按行替换成池条目。
- *  env 有 KV 时按 URL 哈希缓存 URL_RESOLVE_TTL（读侧 `ts` 与写侧 `expirationTtl` 同一窗口，
- *  过期即淘汰而不是无限累积）；抓取失败沿用上次解析结果并打 warn。
+ *  两级缓存与反代池解析一致：一级 isolate 内 Map（10 分钟）→ 二级 Cache API（同 PoP 跨 isolate，
+ *  10 分钟）；未命中再抓取远程。抓取失败沿用上次解析结果（若有）并打 warn。
  *  所有来源统一按 IP:Port 去重（对齐 cfnew）。 */
-export async function resolveUrlEntries(entries: string[], env?: Env): Promise<string[]> {
+export async function resolveUrlEntries(entries: string[]): Promise<string[]> {
     // 1. 展开可能包含逗号分隔的多 URL / 多 IP 条目
     const expandedEntries: string[] = [];
     for (const e of entries) {
@@ -548,45 +596,69 @@ export async function resolveUrlEntries(entries: string[], env?: Env): Promise<s
     await Promise.all(Array.from(urlSet).map(async (url) => {
         const cacheKey = `urlResolved:${fnv1aHash(url)}`;
 
-        // 尝试从 KV 缓存中读取
-        if (env?.kv) {
-            try {
-                const cached = await env.kv.get(cacheKey);
-                if (cached) {
-                    const parsed: { ts: number; lines: string[] } = JSON.parse(cached);
-                    // B-53：过期也先收进内存当**兜底**（下面抓取失败时会用到）。
-                    // 原实现只在未过期时 set，于是「列表 URL 临时不可达」会让该 URL 展开出的
-                    // 全部节点直接从订阅里消失，且没有任何日志。
-                    urlCacheMap.set(url, parsed.lines);
-                    if (Date.now() - parsed.ts < URL_RESOLVE_TTL) return;
+        // 一级 isolate 内存缓存 → 单飞 → 二级 Cache API 缓存 → 远程抓取。
+        // 单飞只共享「正在解析」标记、不共享 Promise（跨请求 Promise 归属问题），同 URL 并发只抓一次。
+        const lines = await crossRequestSingleFlight<string[]>(
+            _urlResolveLoading,
+            cacheKey,
+            () => readUrlResolveCacheEntry(cacheKey),
+            async () => {
+                // 先收好 L1 旧数据：过期也保留作失败兜底（B-53）
+                let staleLines: string[] | null = null;
+                let staleTs = 0;
+                const memEntry = _urlResolveCache.get(cacheKey);
+                if (memEntry) {
+                    staleLines = memEntry.lines;
+                    staleTs = memEntry.ts;
                 }
-            } catch {}
-        }
 
-        // 缓存未命中或过期，并发发起网络请求
-        try {
-            const res = await fetch(encodeUrlForFetch(url), { signal: AbortSignal.timeout(10_000) });
-            if (!res.ok) {
-                console.warn(`[地址列表] ${url} 返回 ${res.status}，沿用上次解析结果（若有）`);
-                return;
-            }
-            const text = await fetchTextWithEncoding(res);
-            const lines = parseUrlLines(text, url);
-            urlCacheMap.set(url, lines);
+                // 二级缓存：Cache API（同一 PoP 内跨 isolate 共享）
+                const apiCached = await readUrlResolveCacheApi(cacheKey);
+                if (apiCached) {
+                    setUrlResolveCacheEntry(cacheKey, { ts: apiCached.ts, lines: apiCached.lines });
+                    return apiCached.lines;
+                }
 
-            if (env?.kv) {
-                try {
-                    // C-10：与读侧的 ts 判定对齐的 KV 服务端 TTL —— 原先注释承诺「带 TTL 缓存」但 put 未传
-                    // expirationTtl，键永不过期、随 URL 种类无限累积。Cloudflare KV 的 TTL 按秒计且要求 ≥ 60。
-                    await env.kv.put(cacheKey, JSON.stringify({ ts: Date.now(), lines }), {
-                        expirationTtl: Math.round(URL_RESOLVE_TTL / 1000),
+                // 抓取失败/非 2xx：沿用旧数据并做短退避，避免每个请求都重复访问失效远程地址
+                const fallbackToStale = (): string[] => {
+                    if (staleLines !== null) {
+                        setUrlResolveCacheEntry(cacheKey, {
+                            ts: staleTs,
+                            lines: staleLines,
+                            retryAt: Date.now() + URL_RESOLVE_RETRY_MS,
+                        });
+                        return staleLines;
+                    }
+                    setUrlResolveCacheEntry(cacheKey, {
+                        ts: 0,
+                        lines: [],
+                        retryAt: Date.now() + URL_RESOLVE_RETRY_MS,
                     });
-                } catch {}
-            }
-        } catch (error) {
-            // B-53：抓取失败必须留痕。节点静默消失是最难排查的一类故障。
-            console.warn(`[地址列表] 解析 ${url} 失败，沿用上次解析结果（若有）：${safeErrorMessage(error)}`);
-        }
+                    return [];
+                };
+
+                // 缓存未命中或过期，发起网络请求
+                try {
+                    const res = await fetch(encodeUrlForFetch(url), { signal: AbortSignal.timeout(10_000) });
+                    if (!res.ok) {
+                        console.warn(`[地址列表] ${url} 返回 ${res.status}，沿用上次解析结果（若有）`);
+                        return fallbackToStale();
+                    }
+                    const text = await fetchTextWithEncoding(res);
+                    const resolvedLines = parseUrlLines(text, url);
+                    const resolvedAt = Date.now();
+                    setUrlResolveCacheEntry(cacheKey, { ts: resolvedAt, lines: resolvedLines });
+                    await writeUrlResolveCacheApi(cacheKey, resolvedLines, resolvedAt);
+                    return resolvedLines;
+                } catch (error) {
+                    // B-53：抓取失败必须留痕。节点静默消失是最难排查的一类故障。
+                    console.warn(`[地址列表] 解析 ${url} 失败，沿用上次解析结果（若有）：${safeErrorMessage(error)}`);
+                    return fallbackToStale();
+                }
+            },
+            { tries: URL_RESOLVE_WAIT_TRIES, delayMs: URL_RESOLVE_WAIT_DELAY_MS }
+        );
+        urlCacheMap.set(url, lines ?? []);
     }));
 
     // 3. 按原始顺序装配，将 URL 替换为解析后的结果
@@ -653,6 +725,7 @@ const GOOGLE_DOH = 'https://dns.google/resolve';
 const DOH_CACHE_TTL = 10 * 60 * 1000;   // 有结果 10min
 const DOH_CACHE_EMPTY_TTL = 30 * 1000;  // 空结果 30s
 const DOH_CACHE_MAX = 200;
+const DOH_CACHE_API_PATH = '/__bpb_doh_cache/v1/';
 const _dohAnswerCache = new Map<string, { answers: any[]; time: number; empty: boolean }>();
 
 /** 查询类型 → Answer 里的数字记录类型。只用于判「这一种记录确实没有」——
@@ -751,7 +824,7 @@ async function dohQueryRaw(
     domain: string,
     type: string,
     dohUrl: string,
-    options: { timeoutMs?: number; onFail?: (info: string) => void } = {}
+    options: { timeoutMs?: number; onFail?: (info: string) => void; onResult?: () => void } = {}
 ): Promise<any[]> {
     try {
         const response = await fetch(`${dohUrl}?name=${encodeURIComponent(domain)}&type=${type}`, {
@@ -763,6 +836,8 @@ async function dohQueryRaw(
             return [];
         }
         const data: any = await response.json();
+        // 收到一份语法合法的 DNS JSON 应答（即使 Answer 为空）——用于区分「上游确实没记录」与「源失败」
+        options.onResult?.();
         if (!data.Answer?.length) options.onFail?.('no-answer');
         return data.Answer || [];
     } catch (e) {
@@ -791,9 +866,11 @@ async function dohQueryRaw(
  * 宽限期复用 @common#withTimeout（唯一的「竞速 + 超时」实现）：超时按“放弃等待”处理（catch → null），
  * 不是失败；其定时器由它自己清理。显式 0 要短路，因为 withTimeout 对 ≤0 是“原样返回”。
  */
-async function dohAnswersDual(domain: string, type: string): Promise<any[]> {
-    const fromCf = dohQueryRaw(domain, type, CF_DOH);
-    const fromGoogle = dohQueryRaw(domain, type, GOOGLE_DOH);
+async function dohAnswersDual(domain: string, type: string): Promise<{ answers: any[]; valid: boolean }> {
+    let valid = false;
+    const onResult = () => { valid = true; };
+    const fromCf = dohQueryRaw(domain, type, CF_DOH, { onResult });
+    const fromGoogle = dohQueryRaw(domain, type, GOOGLE_DOH, { onResult });
 
     const first = await Promise.race([
         fromCf.then(answers => ({ source: 'cf' as const, answers })),
@@ -801,13 +878,15 @@ async function dohAnswersDual(domain: string, type: string): Promise<any[]> {
     ]);
 
     // 1) CF 先回
-    if (first.source === 'cf') return first.answers.length ? first.answers : await fromGoogle;
+    if (first.source === 'cf') {
+        return { answers: first.answers.length ? first.answers : await fromGoogle, valid };
+    }
     // 3) Google 先回但空 → 仍等 CF
-    if (!first.answers.length) return await fromCf;
+    if (!first.answers.length) return { answers: await fromCf, valid };
     // 2) Google 先回且非空 → 宽限期内等 CF（保住「CF 优先」）；宽限期 0 直接取 Google
     const grace = dohSourceGraceMs();
     const cfWithinGrace = grace > 0 ? await withTimeout(fromCf, grace, 'DoH 宽限').catch(() => null) : null;
-    return cfWithinGrace && cfWithinGrace.length ? cfWithinGrace : first.answers;
+    return { answers: cfWithinGrace && cfWithinGrace.length ? cfWithinGrace : first.answers, valid };
 }
 
 /**
@@ -815,6 +894,18 @@ async function dohAnswersDual(domain: string, type: string): Promise<any[]> {
  * 键含查询类型（A 与 AAAA 的应答形状不同，不能互相顶替）；域名统一小写（DNS 名大小写不敏感，
  * 否则同一域名换种写法就多存一份）。命中即刷新 LRU 顺序。
  */
+function storeDohAnswerCacheEntry(cacheKey: string, entry: { answers: any[]; time: number; empty: boolean }): void {
+    _dohAnswerCache.set(cacheKey, entry);
+    // 先按绝对 TTL 清过期项，再按 LRU 兜住容量（与反代池缓存同一套）
+    if (_dohAnswerCache.size > DOH_CACHE_MAX) {
+        const now = Date.now();
+        for (const [key, value] of _dohAnswerCache) {
+            if (now - value.time >= DOH_CACHE_TTL) _dohAnswerCache.delete(key);
+        }
+        evictOldest(_dohAnswerCache, DOH_CACHE_MAX);
+    }
+}
+
 async function dohAnswersCached(domain: string, type: string): Promise<any[]> {
     const cacheKey = `${domain.toLowerCase()}|${type}`;
     const cached = _dohAnswerCache.get(cacheKey);
@@ -826,18 +917,30 @@ async function dohAnswersCached(domain: string, type: string): Promise<any[]> {
     }
     if (cached) _dohAnswerCache.delete(cacheKey);
 
-    const answers = await dohAnswersDual(domain, type);
+    // 二级缓存：Cache API（同一 PoP 跨 isolate；按 (domain, qtype) 键）
+    const apiBody = await readCacheApiJson<{ time?: unknown; answers?: unknown; empty?: unknown }>(
+        DOH_CACHE_API_PATH, cacheKey
+    );
+    if (apiBody && typeof apiBody.time === 'number' && typeof apiBody.empty === 'boolean'
+        && Array.isArray(apiBody.answers)
+        && apiBody.answers.every((item: unknown) => item !== null && typeof item === 'object')) {
+        const apiTTL = apiBody.empty ? DOH_CACHE_EMPTY_TTL : DOH_CACHE_TTL;
+        if (Date.now() - apiBody.time < apiTTL) {
+            const entry = { answers: apiBody.answers as any[], time: apiBody.time, empty: apiBody.empty };
+            storeDohAnswerCacheEntry(cacheKey, entry);
+            return entry.answers;
+        }
+    }
+
+    const { answers, valid } = await dohAnswersDual(domain, type);
     // 「空」按**查询类型**判（只带 CNAME 的 A 应答也算空），空结果只留 30s（见 DNS_TYPE_CODE）
     const empty = answersToRecords(answers, DNS_TYPE_CODE[type] ?? -1).length === 0;
-    _dohAnswerCache.set(cacheKey, { answers, time: Date.now(), empty });
-
-    // 先按绝对 TTL 清过期项，再按 LRU 兜住容量（与反代池缓存同一套）
-    if (_dohAnswerCache.size > DOH_CACHE_MAX) {
-        const now = Date.now();
-        for (const [key, value] of _dohAnswerCache) {
-            if (now - value.time >= DOH_CACHE_TTL) _dohAnswerCache.delete(key);
-        }
-        evictOldest(_dohAnswerCache, DOH_CACHE_MAX);
+    const now = Date.now();
+    storeDohAnswerCacheEntry(cacheKey, { answers, time: now, empty });
+    // 失败结果不写 L2（两个源都没拿到语法合法的 DNS JSON 应答）；成功结果按 10min / 空结果 30s 写
+    if (valid) {
+        void writeCacheApiJson(DOH_CACHE_API_PATH, cacheKey, { time: now, answers, empty },
+            (empty ? DOH_CACHE_EMPTY_TTL : DOH_CACHE_TTL) / 1000);
     }
 
     return answers;
@@ -2504,20 +2607,9 @@ export function poolNeedsDns(proxyIP: string): boolean {
 // 会让「缓存里到底是什么形状」变得无法推断）。
 const POOL_CACHE_API_PATH = '/__bpb_pool_cache/v2/';
 
-/** 二级缓存键的 URL：用 Worker 自己的 host 拼，保证 Key 落在本 zone 的 Cache 里。
- *  拿不到 host（异常早期路径）时返回 null → 调用方直接跳过二级缓存。 */
-function poolCacheApiRequest(cacheKey: string): Request | null {
-    const host = globalThis.httpConfig?.hostName;
-    if (!host) return null;
-    return new Request(`https://${host}${POOL_CACHE_API_PATH}${encodeURIComponent(cacheKey)}`);
-}
-
-/** 取二级缓存的句柄 + 请求键。Cache API 不可用（Node / smoke 环境）或拿不到 host 时返回 null。 */
+/** 反代池二级缓存目标（沿用原路径与语义） */
 function poolCacheApiTarget(cacheKey: string): { cache: Cache; request: Request } | null {
-    const cache = (globalThis as { caches?: { default?: Cache } }).caches?.default;
-    if (!cache) return null;
-    const request = poolCacheApiRequest(cacheKey);
-    return request ? { cache, request } : null;
+    return cacheApiTarget(POOL_CACHE_API_PATH, cacheKey);
 }
 
 /** 读二级缓存：未命中 / 已过期 / 结构不符 / 任何异常一律返回 null（调用方继续走 DoH）。 */
