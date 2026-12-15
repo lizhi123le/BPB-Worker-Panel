@@ -115,6 +115,30 @@ function shuffleTake<T>(items: T[], n: number): T[] {
     return copy.slice(0, n);
 }
 
+/** 地址族判定：反代池 host 可能是 `[v6]` 字面量、裸 IPv6、IPv4 或未解析域名。
+ *  只有 IPv6 字面量归入后置梯队，IPv4/域名归入首选梯队。 */
+function isIPv6HostLiteral(host: string): boolean {
+    return host.replace(/^\[|\]$/g, '').includes(':');
+}
+
+/** 反代池抽取：按地址族分梯队返回（IPv4/未解析域名在前，IPv6 在后），总抽取条数仍 ≤ n。
+ *  双栈池优先把大头槽位给 IPv4，仅保留少量 IPv6 槽位作为前梯队全部失败后的兜底；
+ *  纯 IPv6 池（无 IPv4 候选）则全部槽位给 IPv6。各梯队内部沿用原随机抽取与后续逻辑。 */
+function selectProbeEntriesPreferIPv4(entries: [string, number][], n: number): [string, number][][] {
+    const preferred: [string, number][] = [];
+    const fallback: [string, number][] = [];
+    for (const entry of entries) {
+        (isIPv6HostLiteral(entry[0]) ? fallback : preferred).push(entry);
+    }
+    if (preferred.length === 0) return fallback.length ? [shuffleTake(fallback, n)] : [];
+    if (fallback.length === 0) return [shuffleTake(preferred, n)];
+    // 双栈：总抽取数保持 n；IPv4 拿大头，至少保留 1 个 IPv6 槽位（n ≥ 2 时）作兜底梯队
+    const v6Slots = n >= 3 ? Math.max(1, Math.floor(n / 3)) : (n >= 2 ? 1 : 0);
+    const pickedV4 = shuffleTake(preferred, Math.max(0, n - v6Slots));
+    const pickedV6 = shuffleTake(fallback, n - pickedV4.length);
+    return [pickedV4, pickedV6].filter(tier => tier.length > 0);
+}
+
 // 代理竞速 IP 级轮询游标：成功候选推进游标（对齐 edgetunnel 缓存反代数组索引 5779/5800）
 let proxyIpPoolCursor = 0;
 
@@ -195,167 +219,171 @@ async function connectWithRaceDial(
     const blacklistBypass = usableEntries.length === 0;
     const drawSource = blacklistBypass ? poolEntries : usableEntries;
 
-    // 抽取条数：env `PROBE_RACE_COUNT`（默认 6，钳 1~15；见 raceProbeCount 的注释）。
-    // 抽取：池内（本次可用的）全部候选都有机会被用到，不再由解析期的 slice(0,8) 把其余候选
-    // 结构性丢弃、锁死 10 分钟。反代池与官方池同一套（理由见函数头对 skipProbe 的说明）。
-    const probeEntries = shuffleTake(drawSource, raceProbeCount());
+    // IPv4 优先、IPv6 兜底：按地址族分梯队（IPv4/未解析域名 → IPv6）。每连接总抽取条数仍受
+    // PROBE_RACE_COUNT 限制；每个梯队内部沿用原有探测/接管/首包/分批竞速/失败记账逻辑，
+    // 只有前一个梯队整体失败才进入下一梯队（纯 IPv6 池没有 IPv4 梯队，直接走 IPv6）。
+    const probeTiers = selectProbeEntriesPreferIPv4(drawSource, raceProbeCount());
+    const totalProbeCount = probeTiers.reduce((sum, tier) => sum + tier.length, 0);
 
-    log(`got ${poolEntries.length} IPs for proxy ${proxyAddr}, drawing ${probeEntries.length} (${poolEntries.length - drawSource.length} in backoff), probing reachability...`);
+    log(`got ${poolEntries.length} IPs for proxy ${proxyAddr}, drawing ${totalProbeCount} (${poolEntries.length - drawSource.length} in backoff), probing reachability...`);
 
-    // 5. 探测（总预算默认值见 utils 的 `PROBE_PHASE_BUDGET_DEFAULT_MS`，env `PROBE_PHASE_BUDGET_MS` 可调 50~3000ms）+ **探测即预连接**：
-    //    第一条被测通的候选，它那条**已经建立的 socket** 直接接管成数据连接，立刻写首包返回。
-    //    为什么不「等整批探测跑完再拨」：那段等待整段落在首包之前，而探测只是筛选、不是裁决 ——
-    //    只要有一条候选已被证明可达，就没有理由为「等最慢那条的结论」按住首包。
-    //    为什么不是「另起一次拨号」（更早的实现）：那要给每条连接多开一个 socket + 一个超时定时器，
-    //    探测相位先收口时还要再等它 —— 净增一份建连成本。接管现成 socket 的成本是 0：
-    //    并发峰值仍是探测窗口 3，不会出现「第 4 条连接」。
-    const probeFailed: [string, number][] = [];
-    // 只以「接管成功」落地：接管没发生就压根不 resolve（那就等 probeDone 那条）——
-    // 所以不需要 null 变体，少一个永远不会出现的状态。
-    let resolveClaim: (winner: ClaimedSocket) => void = () => {};
-    const claimOutcome = new Promise<ClaimedSocket>((resolve) => { resolveClaim = resolve; });
+    for (const probeEntries of probeTiers) {
 
-    /** 接管探测连上的那条 socket（只会被调用一次：filterReachableEntries 内部只交第一条）。
-     *  这里只做三件事：登记到连接级清理钩子（teardown 才关得掉）、交付接管结果、返回 true 表示
-     *  「所有权归我，别关」。写首包/记账留给主流程 —— 一个 ArrayBuffer 只能交给 write 一次，
-     *  必须等主流程确认这条真的赢了再写。 */
-    const claimProbeSocket = (entry: [string, number], socket: Socket): boolean => {
-        const cleanIp = entry[0].replace(/^\[|\]$/g, '');
-        onSocket?.(socket);
-        resolveClaim({ socket, ip: cleanIp, port: entry[1] });
-        return true;
-    };
+        // 5. 探测（总预算默认值见 utils 的 `PROBE_PHASE_BUDGET_DEFAULT_MS`，env `PROBE_PHASE_BUDGET_MS` 可调 50~3000ms）+ **探测即预连接**：
+        //    第一条被测通的候选，它那条**已经建立的 socket** 直接接管成数据连接，立刻写首包返回。
+        //    为什么不「等整批探测跑完再拨」：那段等待整段落在首包之前，而探测只是筛选、不是裁决 ——
+        //    只要有一条候选已被证明可达，就没有理由为「等最慢那条的结论」按住首包。
+        //    为什么不是「另起一次拨号」（更早的实现）：那要给每条连接多开一个 socket + 一个超时定时器，
+        //    探测相位先收口时还要再等它 —— 净增一份建连成本。接管现成 socket 的成本是 0：
+        //    并发峰值仍是探测窗口 3，不会出现「第 4 条连接」。
+        const probeFailed: [string, number][] = [];
+        // 只以「接管成功」落地：接管没发生就压根不 resolve（那就等 probeDone 那条）——
+        // 所以不需要 null 变体，少一个永远不会出现的状态。
+        let resolveClaim: (winner: ClaimedSocket) => void = () => {};
+        const claimOutcome = new Promise<ClaimedSocket>((resolve) => { resolveClaim = resolve; });
 
-    // 探测照常跑完（默认 ≤1s 预算），结论用于批次与黑名单，与是否已接管无关。
-    // 探针在 filterReachableEntries 内部按 3 条滚动窗口限流，所以这里的「不通」是候选自身的结论，
-    // 不是被自己的探测并发撞配额打出来的假失败；预算内没轮到的候选是 'unknown'（不上报、不判死）。
-    const probePromise = filterReachableEntries(probeEntries, (entry, ok) => {
-        if (!ok) probeFailed.push(entry);
-    }, claimProbeSocket, fetcher);
+        /** 接管探测连上的那条 socket（只会被调用一次：filterReachableEntries 内部只交第一条）。
+         *  这里只做三件事：登记到连接级清理钩子（teardown 才关得掉）、交付接管结果、返回 true 表示
+         *  「所有权归我，别关」。写首包/记账留给主流程 —— 一个 ArrayBuffer 只能交给 write 一次，
+         *  必须等主流程确认这条真的赢了再写。 */
+        const claimProbeSocket = (entry: [string, number], socket: Socket): boolean => {
+            const cleanIp = entry[0].replace(/^\[|\]$/g, '');
+            onSocket?.(socket);
+            resolveClaim({ socket, ip: cleanIp, port: entry[1] });
+            return true;
+        };
 
-    // 记账挂在探测**完成**的回调里，不挂在主流程的 await 之后：接管成功会提前 return，
-    // 但「哪些候选是真的不通」仍必须落进黑名单（否则死候选每连接都要白探一次）。
-    probePromise.then((entries) => {
-        // 例外：本批抽取的候选**全部**探测不通 —— 这是「整池集体抖动」的信号，而不是 6 个候选各自死了。
-        // 探测超时（≤2s，默认档实际 ≤369ms）比拨号超时(5s)更严，「探测判死」本来就不等于「拨号连不上」：
-        // filterReachableEntries 会把它们原样返回继续拨号，所以此时不记退避，
-        // 免得一次集体抖动就把整池锁进黑名单（真不通的候选会在拨号超时/写首包失败时按既有逻辑记账）。
-        const allProbeFailed = probeEntries.length > 0 && probeFailed.length === probeEntries.length;
-        if (!blacklistBypass && !allProbeFailed) {
-            for (const [host, port] of probeFailed) blacklistRecord(blacklistKey(host, port));
+        // 探测照常跑完（默认 ≤1s 预算），结论用于批次与黑名单，与是否已接管无关。
+        // 探针在 filterReachableEntries 内部按 3 条滚动窗口限流，所以这里的「不通」是候选自身的结论，
+        // 不是被自己的探测并发撞配额打出来的假失败；预算内没轮到的候选是 'unknown'（不上报、不判死）。
+        const probePromise = filterReachableEntries(probeEntries, (entry, ok) => {
+            if (!ok) probeFailed.push(entry);
+        }, claimProbeSocket, fetcher);
+
+        // 记账挂在探测**完成**的回调里，不挂在主流程的 await 之后：接管成功会提前 return，
+        // 但「哪些候选是真的不通」仍必须落进黑名单（否则死候选每连接都要白探一次）。
+        probePromise.then((entries) => {
+            // 例外：本批抽取的候选**全部**探测不通 —— 这是「整池集体抖动」的信号，而不是 6 个候选各自死了。
+            // 探测超时（≤2s，默认档实际 ≤369ms）比拨号超时(5s)更严，「探测判死」本来就不等于「拨号连不上」：
+            // filterReachableEntries 会把它们原样返回继续拨号，所以此时不记退避，
+            // 免得一次集体抖动就把整池锁进黑名单（真不通的候选会在拨号超时/写首包失败时按既有逻辑记账）。
+            const allProbeFailed = probeEntries.length > 0 && probeFailed.length === probeEntries.length;
+            if (!blacklistBypass && !allProbeFailed) {
+                for (const [host, port] of probeFailed) blacklistRecord(blacklistKey(host, port));
+            }
+            log(`reachable proxy IPs: ${entries.map(([h, p]) => `${h}:${p}`).join(', ')}`);
+        }).catch(() => { /* 探测本身不抛；兜一层，别让未处理的 rejection 逃出去 */ });
+
+        // 接管窗口：接管到连接（已建立）/ 探测收口。接管一定早于收口发生（在探测 worker 内），
+        // 所以这里不需要「收口后再等它一会儿」—— 那一步只在更早的「另起一次拨号」实现里才需要。
+        const probeDone = probePromise.then<null, null>(() => null, () => null);
+        const claimed = await Promise.race([claimOutcome, probeDone]);
+
+        if (claimed) {
+            // 写首包/清黑名单/打点统一由 commitWinner 负责（一个 ArrayBuffer 只写一次，见该函数）
+            if (await commitWinner(claimed, rawClientData, log, proxyAddr, 'race dial winner (probe socket, no extra dial)')) {
+                return { socket: claimed.socket, usedIp: claimed.ip };
+            }
+            // 写首包失败：该候选已记账并关过 socket，落回批次循环（批次里的预检会跳过它）
         }
-        log(`reachable proxy IPs: ${entries.map(([h, p]) => `${h}:${p}`).join(', ')}`);
-    }).catch(() => { /* 探测本身不抛；兜一层，别让未处理的 rejection 逃出去 */ });
 
-    // 接管窗口：接管到连接（已建立）/ 探测收口。接管一定早于收口发生（在探测 worker 内），
-    // 所以这里不需要「收口后再等它一会儿」—— 那一步只在更早的「另起一次拨号」实现里才需要。
-    const probeDone = probePromise.then<null, null>(() => null, () => null);
-    const claimed = await Promise.race([claimOutcome, probeDone]);
+        const reachableEntries = await probePromise;
 
-    if (claimed) {
-        // 写首包/清黑名单/打点统一由 commitWinner 负责（一个 ArrayBuffer 只写一次，见该函数）
-        if (await commitWinner(claimed, rawClientData, log, proxyAddr, 'race dial winner (probe socket, no extra dial)')) {
-            return { socket: claimed.socket, usedIp: claimed.ip };
-        }
-        // 写首包失败：该候选已记账并关过 socket，落回批次循环（批次里的预检会跳过它）
-    }
+        // 对齐 cfnew 取官方直连地址（每次连接随机取一个官方 IP）：
+        // 每次连接随机起点，让不同连接从池中不同位置开始竞速拨号，
+        // 分散负载到全部候选 IP，避免所有连接从同一游标位置起步；
+        // 可达性探测/黑名单/分批兜底逻辑不变
+        const raceStartOffset = Math.floor(Math.random() * reachableEntries.length);
 
-    const reachableEntries = await probePromise;
+        // 6. 分批竞速拨号（IP 级游标轮询，对齐 edgetunnel 5779/5800）
+        const dialConcurrency = RACE_DIAL_CONCURRENCY;
+        let offset = 0;
 
-    // 对齐 cfnew 取官方直连地址（每次连接随机取一个官方 IP）：
-    // 每次连接随机起点，让不同连接从池中不同位置开始竞速拨号，
-    // 分散负载到全部候选 IP，避免所有连接从同一游标位置起步；
-    // 可达性探测/黑名单/分批兜底逻辑不变
-    const raceStartOffset = Math.floor(Math.random() * reachableEntries.length);
+        for (let batch = 0; batch < RACE_DIAL_MAX_BATCHES && offset < reachableEntries.length; batch++) {
+            // 游标轮询取候选：索引 = (游标 + 随机起点 + 偏移) % 池长度（对齐 edgetunnel 5779 + cfnew 随机起点）
+            const poolLen = reachableEntries.length;
+            const batchEntries: [string, number][] = [];
+            const batchIndexes: number[] = [];
+            for (let j = 0; j < dialConcurrency && offset + j < poolLen; j++) {
+                const idx = (proxyIpPoolCursor + raceStartOffset + offset + j) % poolLen;
+                batchEntries.push(reachableEntries[idx]);
+                batchIndexes.push(idx);
+            }
+            offset += dialConcurrency;
 
-    // 6. 分批竞速拨号（IP 级游标轮询，对齐 edgetunnel 5779/5800）
-    const dialConcurrency = RACE_DIAL_CONCURRENCY;
-    let offset = 0;
+            if (batchEntries.length === 0) continue;
 
-    for (let batch = 0; batch < RACE_DIAL_MAX_BATCHES && offset < reachableEntries.length; batch++) {
-        // 游标轮询取候选：索引 = (游标 + 随机起点 + 偏移) % 池长度（对齐 edgetunnel 5779 + cfnew 随机起点）
-        const poolLen = reachableEntries.length;
-        const batchEntries: [string, number][] = [];
-        const batchIndexes: number[] = [];
-        for (let j = 0; j < dialConcurrency && offset + j < poolLen; j++) {
-            const idx = (proxyIpPoolCursor + raceStartOffset + offset + j) % poolLen;
-            batchEntries.push(reachableEntries[idx]);
-            batchIndexes.push(idx);
-        }
-        offset += dialConcurrency;
+            log(`race dialing batch ${batch + 1}: ${batchEntries.map(([h, p]) => `${h}:${p}`).join(', ')}`);
 
-        if (batchEntries.length === 0) continue;
+            // 并发拨号，取**最快**成功的（黑名单预检跳过已知不通的 IP:port，对齐 edgetunnel 5782-5786）
+            // B-11：batchWinnerClaimed 是本批的「先到先得」闸门 —— 只有第一条成功连上的候选会认领，
+            // 之后连上的候选立即关闭并抛 'lost race'，因此不会有无人认领的 socket 残留。
+            // R-03：单候选的「拨号 + 等建立 + 写首包 + 失败回收」由 dialCandidate 统一提供。
+            let batchWinnerClaimed = false;
+            const dialPromises = batchEntries.map(async ([ip, entryPort], j) => {
+                const cleanIp = ip.replace(/^\[|\]$/g, '');
+                const key = blacklistKey(cleanIp, entryPort);
+                // 抽取阶段已按黑名单过滤过；这里只兜住「抽取 → 拨号」之间被并发连接新拉黑的键。
+                // blacklistBypass（全池退避中）时不跳过，保证最后兜底仍真的会拨号。
+                // 用 throw 而不是返回 socket:null —— Promise.any 只该在「真的拿到了 socket」时才 settle。
+                if (!blacklistBypass && blacklistCheck(key)) throw new Error('candidate blacklisted');
 
-        log(`race dialing batch ${batch + 1}: ${batchEntries.map(([h, p]) => `${h}:${p}`).join(', ')}`);
+                // 先到先得闸门与黑名单记账留在本路径；建连与写首包的收口见 openCandidate / writeFirstPacket
+                let socket: Socket;
+                try {
+                    socket = await openCandidate(
+                        { hostname: cleanIp, port: entryPort },
+                        PROXY_DIAL_TIMEOUT,
+                        fetcher,
+                        { onSocket }
+                    );
+                } catch (dialError) {
+                    // 连不上/建连超时是这个候选自己的问题 → 记一次退避（「输掉竞速」不记：它是通了的，
+                    // 见下面的 batchWinnerClaimed 分支）。openCandidate 只关闭 socket、不记账，
+                    // 所以这条路径必须自己记 —— 否则死候选会被每次连接反复拨。
+                    if (!blacklistBypass) blacklistRecord(key);
+                    throw dialError;
+                }
 
-        // 并发拨号，取**最快**成功的（黑名单预检跳过已知不通的 IP:port，对齐 edgetunnel 5782-5786）
-        // B-11：batchWinnerClaimed 是本批的「先到先得」闸门 —— 只有第一条成功连上的候选会认领，
-        // 之后连上的候选立即关闭并抛 'lost race'，因此不会有无人认领的 socket 残留。
-        // R-03：单候选的「拨号 + 等建立 + 写首包 + 失败回收」由 dialCandidate 统一提供。
-        let batchWinnerClaimed = false;
-        const dialPromises = batchEntries.map(async ([ip, entryPort], j) => {
-            const cleanIp = ip.replace(/^\[|\]$/g, '');
-            const key = blacklistKey(cleanIp, entryPort);
-            // 抽取阶段已按黑名单过滤过；这里只兜住「抽取 → 拨号」之间被并发连接新拉黑的键。
-            // blacklistBypass（全池退避中）时不跳过，保证最后兜底仍真的会拨号。
-            // 用 throw 而不是返回 socket:null —— Promise.any 只该在「真的拿到了 socket」时才 settle。
-            if (!blacklistBypass && blacklistCheck(key)) throw new Error('candidate blacklisted');
+                // B-11：晚到的候选（本批已经有人连上）自行关闭并出局
+                if (batchWinnerClaimed) {
+                    try { socket.close(); } catch {}
+                    throw new Error('lost race');
+                }
+                batchWinnerClaimed = true;
+                return { socket, ip: cleanIp, port: entryPort, index: batchIndexes[j] };
+            });
 
-            // 先到先得闸门与黑名单记账留在本路径；建连与写首包的收口见 openCandidate / writeFirstPacket
-            let socket: Socket;
+            // B-11：取**最快成功**的候选（Promise.any），不再 `await Promise.allSettled`。
+            // 原实现有两个问题：① 单条候选最多等 PROXY_DIAL_TIMEOUT(5s)，于是「1 条 10ms 连上 +
+            // 2 条黑洞」也要白等 5s 才写首包（批次上限 5 → 单跳最坏 25s，再叠加回退阶梯最坏 75s）；
+            // ② allSettled 的结果数组按**入参顺序**排列，for 取到的是「池序第一个成功者」而不是最快者 ——
+            // 与注释「取最快成功的」以及同文件 connectWithDirectRaceDial 的 Promise.any 语义都不一致。
+            // 败者由 dial 内的 batchWinnerClaimed 分支自行关闭，不会留下无人认领的 socket。
+            let winner: { socket: Socket; ip: string; port: number; index: number } | null = null;
             try {
-                socket = await openCandidate(
-                    { hostname: cleanIp, port: entryPort },
-                    PROXY_DIAL_TIMEOUT,
-                    fetcher,
-                    { onSocket }
-                );
-            } catch (dialError) {
-                // 连不上/建连超时是这个候选自己的问题 → 记一次退避（「输掉竞速」不记：它是通了的，
-                // 见下面的 batchWinnerClaimed 分支）。openCandidate 只关闭 socket、不记账，
-                // 所以这条路径必须自己记 —— 否则死候选会被每次连接反复拨。
-                if (!blacklistBypass) blacklistRecord(key);
-                throw dialError;
+                winner = await Promise.any(dialPromises);
+            } catch {
+                // AggregateError：本批所有候选都失败（各自已在 dial 内关 socket 并记黑名单）
+                winner = null;
             }
 
-            // B-11：晚到的候选（本批已经有人连上）自行关闭并出局
-            if (batchWinnerClaimed) {
-                try { socket.close(); } catch {}
-                throw new Error('lost race');
+            if (winner) {
+                const { socket, ip: winnerIp, port: winnerPort, index } = winner;
+                // 必须在关闭其余候选之前写首包，避免连接被重置；
+                // 成功时游标推进到该候选（对齐 edgetunnel 5799-5800），其余记账见 commitWinner
+                if (await commitWinner({ socket, ip: winnerIp, port: winnerPort }, rawClientData, log, proxyAddr, 'race dial winner', index)) {
+                    return { socket, usedIp: winnerIp };
+                }
             }
-            batchWinnerClaimed = true;
-            return { socket, ip: cleanIp, port: entryPort, index: batchIndexes[j] };
-        });
 
-        // B-11：取**最快成功**的候选（Promise.any），不再 `await Promise.allSettled`。
-        // 原实现有两个问题：① 单条候选最多等 PROXY_DIAL_TIMEOUT(5s)，于是「1 条 10ms 连上 +
-        // 2 条黑洞」也要白等 5s 才写首包（批次上限 5 → 单跳最坏 25s，再叠加回退阶梯最坏 75s）；
-        // ② allSettled 的结果数组按**入参顺序**排列，for 取到的是「池序第一个成功者」而不是最快者 ——
-        // 与注释「取最快成功的」以及同文件 connectWithDirectRaceDial 的 Promise.any 语义都不一致。
-        // 败者由 dial 内的 batchWinnerClaimed 分支自行关闭，不会留下无人认领的 socket。
-        let winner: { socket: Socket; ip: string; port: number; index: number } | null = null;
-        try {
-            winner = await Promise.any(dialPromises);
-        } catch {
-            // AggregateError：本批所有候选都失败（各自已在 dial 内关 socket 并记黑名单）
-            winner = null;
+            // 走到这里说明本批没有一个候选写成功：每个 fulfilled 的候选都已在上面那个 write 失败的 catch 分支里
+            // 记过黑名单并关过 socket。原先这里再来一遍"本批次全部失败"循环，会把同一键的失败数**再加一次**
+            // （IP_BLACKLIST_MAX_FAIL=3 时两批就拉黑），属重复记账，已删除 —— 封禁节奏回到阈值本身。
         }
-
-        if (winner) {
-            const { socket, ip: winnerIp, port: winnerPort, index } = winner;
-            // 必须在关闭其余候选之前写首包，避免连接被重置；
-            // 成功时游标推进到该候选（对齐 edgetunnel 5799-5800），其余记账见 commitWinner
-            if (await commitWinner({ socket, ip: winnerIp, port: winnerPort }, rawClientData, log, proxyAddr, 'race dial winner', index)) {
-                return { socket, usedIp: winnerIp };
-            }
-        }
-
-        // 走到这里说明本批没有一个候选写成功：每个 fulfilled 的候选都已在上面那个 write 失败的 catch 分支里
-        // 记过黑名单并关过 socket。原先这里再来一遍"本批次全部失败"循环，会把同一键的失败数**再加一次**
-        // （IP_BLACKLIST_MAX_FAIL=3 时两批就拉黑），属重复记账，已删除 —— 封禁节奏回到阈值本身。
     }
 
-    // 所有批次都失败，抛出错误让上层处理兜底
+    // 所有梯队/批次都失败，抛出错误让上层处理兜底
     throw new Error(`All race dial attempts failed for proxy ${proxyAddr}`);
 }
 
@@ -386,6 +414,8 @@ async function connectWithDirectRaceDial(
 ): Promise<{ socket: Socket; usedIp: string }> {
     // 1. 构建 IP 池：IP 字面量直接用；域名则 DoH 解析（A + AAAA）
     let pool: string[];
+    // 每个候选在「原始固定顺序池」中的下标（用于推进轮询游标，保持原逻辑语义）
+    let poolBaseIndexes: number[] = [0];
     if (isIPLiteral(targetAddress)) {
         pool = [targetAddress];
     } else {
@@ -399,7 +429,7 @@ async function connectWithDirectRaceDial(
         //   「force the use of IPv6 only」的 DNS 名字发 ajax，且**耗时也参与判定**；实测
         //   ipv6. / v6. / mtu1280. / aaaa.test-ipv6.com 均只有 AAAA、无 A
         //   （test-ipv6.com 主站则是 A=4、无 AAAA，官方说明是刻意的）。
-        //   顺序：IPv4 在前（保持既有「v4 优先」语义与故障域，双栈目标行为不变），IPv6 追加在后，
+        //   顺序：IPv4 在前（IPv4 优先，IPv6 仅作兜底），IPv6 追加在后，
         //   以方括号形式承载 —— 与 resolveProxyIPPool 的 `[${data}]` 口径一致：黑名单键
         //   `${ip}:${port}` 不会与 IPv4 混淆，拨号前统一由 `ip.replace(/^\[|\]$/g, '')` 去括号。
         //
@@ -418,9 +448,25 @@ async function connectWithDirectRaceDial(
         const { ipv4, ipv6 } = await resolveTargetDNS(targetAddress);
         const window = RACE_DIAL_MAX_BATCHES * DIRECT_RACE_CONCURRENCY;
         const ipCandidates = [...ipv4, ...ipv6.map(ip => `[${ip}]`)].slice(0, Math.max(1, window - 1));
+        // IPv4 优先、IPv6 兜底：同族内保持原有轮询偏移，IPv4 候选块整体排在 IPv6 候选块之前。
+        // 域名兜底候选仍排在最后（保留「域名恒定在窗口内最后一个位置」的既有保证）。
+        const v4Candidates = ipCandidates.filter(ip => !isIPv6HostLiteral(ip));
+        const v6Candidates = ipCandidates.filter(ip => isIPv6HostLiteral(ip));
+        const v4Start = v4Candidates.length ? directPoolRoundRobin % v4Candidates.length : 0;
+        const v6Start = v6Candidates.length ? directPoolRoundRobin % v6Candidates.length : 0;
+        const rotatedV4 = [...v4Candidates.slice(v4Start), ...v4Candidates.slice(0, v4Start)];
+        const rotatedV6 = [...v6Candidates.slice(v6Start), ...v6Candidates.slice(0, v6Start)];
+        const orderedIpCandidates = [...rotatedV4, ...rotatedV6];
+        const orderedIpBaseIndexes = [
+            ...rotatedV4.map((_, i) => (v4Start + i) % Math.max(1, v4Candidates.length)),
+            ...rotatedV6.map((_, i) => v4Candidates.length + (v6Start + i) % Math.max(1, v6Candidates.length)),
+        ];
         // cfnew 同款兜底（cfnew L213 `if (已去重.length === 0) return [域名]`）：A / AAAA 一条都没
         // 解析出来时也要有一个可拨候选。非空地址才附域名，空地址维持下面原有的抛错。
-        pool = targetAddress ? [...ipCandidates, targetAddress] : ipCandidates;
+        pool = targetAddress ? [...orderedIpCandidates, targetAddress] : orderedIpCandidates;
+        poolBaseIndexes = targetAddress
+            ? [...orderedIpBaseIndexes, ipCandidates.length]
+            : orderedIpBaseIndexes;
     }
 
     if (pool.length === 0) {
@@ -429,68 +475,86 @@ async function connectWithDirectRaceDial(
 
     log(`direct dial IP pool: ${pool.join(', ')}`);
 
-    // 2. 轮询偏移：大素数取模防溢出，避免每次总是从第一个 IP 开始
-    const startOffset = directPoolRoundRobin % pool.length;
     let attemptedBatches = 0;
 
-    // 3. 分批竞速拨号：每批并发 DIRECT_RACE_CONCURRENCY 个，黑名单内的候选直接跳过
+    // 2. 分批竞速拨号：每批并发 DIRECT_RACE_CONCURRENCY 个，黑名单内的候选直接跳过。
+    //    pool 已按「IPv4 块 → IPv6 块 → 域名兜底」排序（各块内轮询偏移），顺序切片即可覆盖全部
+    //    候选（池长 ≤ 窗口，批次数不会超过 RACE_DIAL_MAX_BATCHES）。
     for (let k = 0; k < pool.length && attemptedBatches < RACE_DIAL_MAX_BATCHES; k += DIRECT_RACE_CONCURRENCY) {
         const batchCandidates: { hostname: string; port: number; key: string; index: number }[] = [];
         for (let j = 0; j < DIRECT_RACE_CONCURRENCY && k + j < pool.length; j++) {
-            const realIndex = (startOffset + k + j) % pool.length;
+            const realIndex = k + j;
             const ip = pool[realIndex];
             const key = blacklistKey(ip, targetPort);
             if (blacklistCheck(key)) continue; // 黑名单预检，不计 failCount
-            batchCandidates.push({ hostname: ip.replace(/^\[|\]$/g, ''), port: targetPort, key, index: realIndex });
+            batchCandidates.push({ hostname: ip.replace(/^\[|\]$/g, ''), port: targetPort, key, index: poolBaseIndexes[realIndex] });
         }
         if (batchCandidates.length === 0) continue;
         attemptedBatches++;
 
         log(`direct race dialing batch ${attemptedBatches}: ${batchCandidates.map(c => c.key).join(', ')}`);
 
-        // 并发拨号，取最快成功的（对齐 cfnew 并发连接候选 Promise.any）
-        // 并发拨号，取最快成功的（对齐 cfnew 并发连接候选 Promise.any）
-        // R-03：建连归 openCandidate（统一 onSocket 时机 / 超时关连接 / 定时器清理），
-        // 首包由**胜者单独写**（共享 ArrayBuffer 不可写多次）。
-        const dialPromises = batchCandidates.map(async (candidate) => {
-            const socket = await openCandidate(
-                { hostname: candidate.hostname, port: candidate.port },
-                DIRECT_DIAL_TIMEOUT,
-                fetcher,
-                { onSocket }
-            );
-            return { socket, candidate };
-        });
+        // 批内 IPv4 优先：混合批次先拨 IPv4（及未解析域名），该组全部失败后再拨 IPv6；
+        // 纯同族批次保持原来的并发竞速（取最快成功者）。
+        const preferred = batchCandidates.filter(c => !isIPv6HostLiteral(c.hostname));
+        const fallback = batchCandidates.filter(c => isIPv6HostLiteral(c.hostname));
+        const familyGroups = preferred.length > 0 && fallback.length > 0 ? [preferred, fallback] : [batchCandidates];
 
-        try {
-            const { socket, candidate } = await Promise.any(dialPromises);
+        for (const group of familyGroups) {
+            // 并发拨号，取最快成功的（对齐 cfnew 并发连接候选 Promise.any）
+            // R-03：建连归 openCandidate（统一 onSocket 时机 / 超时关连接 / 定时器清理），
+            // 首包由**胜者单独写**（共享 ArrayBuffer 不可写多次）。
+            const dialPromises = group.map(async (candidate) => {
+                const socket = await openCandidate(
+                    { hostname: candidate.hostname, port: candidate.port },
+                    DIRECT_DIAL_TIMEOUT,
+                    fetcher,
+                    { onSocket }
+                );
+                return { socket, candidate };
+            });
 
-            // 先写首包（只有胜者写），再关闭败者 —— 顺序反了会因连接被重置而丢首包
-            await writeFirstPacket(socket, rawClientData);
+            let winner: { socket: Socket; candidate: typeof group[number] } | null = null;
+            try {
+                winner = await Promise.any(dialPromises);
+            } catch {
+                // 本组全部建连失败 → 记录黑名单（对齐 cfnew L4763）并回收可能已建立的败者
+                for (const candidate of group) blacklistRecord(candidate.key);
+                for (const p of dialPromises) {
+                    p.then(({ socket: otherSocket }) => {
+                        try { otherSocket.close(); } catch {}
+                    }).catch(() => {});
+                }
+                continue; // 首选组失败后进入 IPv6 兜底组
+            }
+
+            try {
+                // 先写首包（只有胜者写），再关闭败者 —— 顺序反了会因连接被重置而丢首包
+                await writeFirstPacket(winner.socket, rawClientData);
+            } catch (writeError) {
+                // 胜者首包写失败：同原逻辑，记账并回收本组候选，结束本批（进入下一批）
+                for (const candidate of group) blacklistRecord(candidate.key);
+                for (const p of dialPromises) {
+                    p.then(({ socket: otherSocket }) => {
+                        try { otherSocket.close(); } catch {}
+                    }).catch(() => {});
+                }
+                break;
+            }
 
             // 关闭其余候选 socket（对齐 cfnew 并发连接候选关闭败者）
             for (const p of dialPromises) {
                 p.then(({ socket: otherSocket }) => {
-                    if (otherSocket !== socket) {
+                    if (otherSocket !== winner!.socket) {
                         try { otherSocket.close(); } catch {}
                     }
                 }).catch(() => {});
             }
 
-            blacklistClear(candidate.key);
-            directPoolRoundRobin = candidate.index;
-            log(`direct race dial winner: ${candidate.key}`);
-            return { socket, usedIp: candidate.hostname };
-        } catch (batchError) {
-            // 本批全部失败（或胜者首包写失败）→ 记录黑名单（对齐 cfnew L4763），并回收可能已建立的败者
-            for (const candidate of batchCandidates) {
-                blacklistRecord(candidate.key);
-            }
-            for (const p of dialPromises) {
-                p.then(({ socket: otherSocket }) => {
-                    try { otherSocket.close(); } catch {}
-                }).catch(() => {});
-            }
+            blacklistClear(winner.candidate.key);
+            directPoolRoundRobin = winner.candidate.index;
+            log(`direct race dial winner: ${winner.candidate.key}`);
+            return { socket: winner.socket, usedIp: winner.candidate.hostname };
         }
     }
 

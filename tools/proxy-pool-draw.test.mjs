@@ -24,7 +24,8 @@
  *      （曾经按 32 条截断，被砍掉的 18 条连一次探测机会都没有）
  *   7. 地区隔离：面板按 `@地区` 锚定的条目，wk=KR/SG 时各自只解析并抽取本地区的池，
  *      不混入其它地区的 IP
- *   8. 不砍 IPv6：解析 A + AAAA 时，AAAA 以 `[v6]` 入池并**同等参与**抽取与探测
+ *   8. 不砍 IPv6：解析 A + AAAA 时，AAAA 以 `[v6]` 入池；但**IPv4 优先**（探测/接管/首包/
+ *      分批/兜底均先拨 IPv4，只有 IPv4 梯队整体失败才走 IPv6 梯队）
  *      （回归钉：防止以后有人把 v6 候选过滤掉，或用 `split(':')` 之类把 v6 键解析坏）
  *   9. 指定地区 + 默认模式 + CF 目标：反代池（含内置兜底）应该是池首跳的**第一优先**，
  *      成功即不再拨官方直连池（官方池只留在回退阶梯的下一级）
@@ -52,6 +53,7 @@ const BIG_DOMAIN = 'big-pool.example.net';
 const KR_DOMAIN = 'kr-pool.example.net';
 const SG_DOMAIN = 'sg-pool.example.net';
 const V6_DOMAIN = 'v6-pool.example.net';
+const V6ONLY_DOMAIN = 'v6only-pool.example.net';
 const TARGET = 'ipv4.icanhazip.com';
 // 命中 Cloudflare 网段的目标域名（DoH 桩解析到 104.16.0.0/13），用于验证池首跳的目标识别路径
 const CF_TARGET = 'cf-target.example.com';
@@ -65,9 +67,16 @@ const BIG_POOL = Array.from({ length: 50 }, (_, i) => `10.30.0.${i + 1}`);
 // 两个不同地区的池（真实地区池互不重叠），用于验证 @地区 锚定的池隔离
 const KR_POOL = Array.from({ length: 12 }, (_, i) => `10.40.0.${i + 1}`);
 const SG_POOL = Array.from({ length: 12 }, (_, i) => `10.50.0.${i + 1}`);
-// 双栈池：同一域名同时发布 A 与 AAAA，用来钉「AAAA 以 [v6] 入池并同等参与抽取/探测」
+// 双栈池：同一域名同时发布 A 与 AAAA，用来钉「AAAA 入池，但 IPv4 优先、IPv6 仅作兜底」
 const V6_A = ['10.60.0.1', '10.60.0.2', '10.60.0.3'];
 const V6_AAAA = ['2001:db8::1', '2001:db8::2', '2001:db8::3'];
+// 直连竞速双栈目标：验证直连路径同样 IPv4 优先、IPv6 仅作兜底（地址与反代池池互不重叠）
+const DIRECT_DOMAIN = 'direct-dual.example.com';
+const DIRECT_A = ['10.80.0.1', '10.80.0.2', '10.80.0.3'];
+const DIRECT_AAAA = ['2001:db8:1::1', '2001:db8:1::2', '2001:db8:1::3'];
+// 纯 IPv6 目标（只有 AAAA、没有 A）：确认目标为纯 IPv6 时直接优先走 IPv6
+const DIRECT_V6ONLY_DOMAIN = 'direct-v6only.example.com';
+const DIRECT_V6ONLY_AAAA = ['2001:db8:2::1', '2001:db8:2::2'];
 // 慢候选池（阶段 H）：**首次**建连要 SLOW_MS 才成功（＝可达性探测那一次），之后的建连立即成功。
 // 这样「等探测」与「真拨」两段耗时可以分开断言，不会被单一时延混在一起。
 const SLOW_DOMAIN = 'slow-pool.example.net';
@@ -256,6 +265,9 @@ function dohRecordsFor(name) {
     if (n.includes('kr-pool')) return { a: KR_POOL, aaaa: [] };
     if (n.includes('sg-pool')) return { a: SG_POOL, aaaa: [] };
     if (n.includes('v6-pool')) return { a: V6_A, aaaa: V6_AAAA };
+    if (n.includes('v6only-pool')) return { a: [], aaaa: V6_AAAA };
+    if (n.includes('direct-dual')) return { a: DIRECT_A, aaaa: DIRECT_AAAA };
+    if (n.includes('direct-v6only')) return { a: [], aaaa: DIRECT_V6ONLY_AAAA };
     // 阶段 H：6 条慢候选（首次建连 SLOW_MS）
     if (n.includes('slow-pool')) return { a: SLOW_POOL, aaaa: [] };
     // 目标识别测试：解析到 Cloudflare 网段（104.16.0.0/13），首跳应走池
@@ -462,40 +474,49 @@ check('大池抽出的候选都来自该池',
     big.probed.size > 0 && [...big.probed].every((ip) => BIG_POOL.includes(ip)),
     `probed=${[...big.probed].join(',')}`);
 
-// ── 阶段 E：不砍 IPv6（A + AAAA 都要入池、都要参与抽取与探测）
+// ── 阶段 E：不砍 IPv6（A + AAAA 都要入池），但 IPv4 优先、IPv6 仅作兜底
 //    回归钉：曾经有人把 AAAA 丢掉（直连池只取 ipv4），或把 v6 键用 split(':') 解析坏 —— 这里全钉住。
-//    ⚠️ 「探测即预连接」后单次连接**只会碰 1~3 个候选**（接管成功即停止发起新探测，这是省 socket 的
-//    关键），所以这里按多轮累积覆盖，而不是要求一次连接碰满 6 条。
-out(`— 阶段 E：${V6_DOMAIN} 同时发布 ${V6_A.length} 条 A + ${V6_AAAA.length} 条 AAAA，两类都要在池里并被抽到 —`);
+//    同时钉住地址族优先级：IPv4 可用时探测只碰 IPv4 梯队（IPv6 不参与并发竞速，不会因延迟更低抢先
+//    接管首包）；IPv4 全部不通时才进入 IPv6 梯队兜底并成功连通。
+out(`— 阶段 E：${V6_DOMAIN} 同时发布 ${V6_A.length} 条 A + ${V6_AAAA.length} 条 AAAA → 入池 6 条，IPv4 优先/IPv6 兜底 —`);
 env.PROXY_IP = V6_DOMAIN;
-const v6runs = [];
-const v6Probed = new Set();
-for (let i = 0; i < 20; i++) {
-    const r = await runConnection();
-    v6runs.push(r);
-    for (const h of r.probed) v6Probed.add(h);
-    // 6 条全部被碰过就收工；每轮 1~3 条，20 轮仍未覆盖的概率 < 1e-6
-    if (V6_A.every((ip) => v6Probed.has(ip)) && V6_AAAA.every((ip) => v6Probed.has(ip))) break;
-}
-const v6First = v6runs[0];
-const v6ProbedV6 = [...v6Probed].filter((h) => h.includes(':'));
-const v6ProbedV4 = [...v6Probed].filter((h) => !h.includes(':'));
+const v6First = await runConnection();
+const v6ProbedV6 = [...v6First.probed].filter((h) => h.includes(':'));
+const v6ProbedV4 = [...v6First.probed].filter((h) => !h.includes(':'));
 
 check(`双栈池全量入池（A ${V6_A.length} + AAAA ${V6_AAAA.length} = ${V6_A.length + V6_AAAA.length} 条）`,
     v6First.poolSize === V6_A.length + V6_AAAA.length,
     `poolSize=${v6First.poolSize} log=${v6First.drawLog}`);
-check('AAAA 候选确实进入抽取/探测（3 条 v6 都被抽到过）',
-    V6_AAAA.every((ip) => v6Probed.has(ip)),
-    `v6probed=${v6ProbedV6.sort().join(',')} 期望=${V6_AAAA.join(',')} runs=${v6runs.length}`);
-check('A 候选同样被抽到（v6 不是靠挤掉 v4 才进池的）',
-    V6_A.every((ip) => v6Probed.has(ip)),
-    `v4probed=${v6ProbedV4.sort().join(',')} runs=${v6runs.length}`);
+check('IPv4 可用时先探 IPv4：连接成功且不碰 IPv6 候选（v6 不抢首包）',
+    v6First.status === 101 && v6ProbedV4.length > 0 && v6ProbedV6.length === 0,
+    `status=${v6First.status} probed=${[...v6First.probed].join(',')} v4=${v6ProbedV4.join(',')} v6=${v6ProbedV6.join(',')}`);
+check('IPv4 优先时首包走 IPv4 候选（胜者日志为 IPv4）',
+    v6First.logs.some((l) => l.includes('race dial winner') && V6_A.some((ip) => l.includes(ip))),
+    `logs=${v6First.logs.filter((l) => l.includes('race dial winner')).join(' | ')}`);
+
+// IPv4 全部不通 → 必须降级到 IPv6 梯队并连通（AAAA 入池与兜底能力不丢）
+for (const ip of V6_A) FAILING.add(ip);
+const v6Fallback = await runConnection();
+for (const ip of V6_A) FAILING.delete(ip);
+const v6FallbackProbed = [...v6Fallback.probed].filter((h) => h.includes(':'));
+check('IPv4 全部不通时降级到 IPv6 梯队：v6 候选被探测并连通成功',
+    v6Fallback.status === 101 && v6FallbackProbed.length > 0
+    && v6FallbackProbed.every((h) => V6_AAAA.includes(h)),
+    `status=${v6Fallback.status} probed=${[...v6Fallback.probed].join(',')} v6=${v6FallbackProbed.join(',')}`);
 check('抽取键未被 v6 的冒号解析坏（抽到的 host 都是完整地址，无 2001 之类的截断）',
-    v6ProbedV6.every((h) => /^[0-9a-fA-F:]+$/.test(h) && h.split(':').length >= 3),
-    `v6probed=${v6ProbedV6.sort().join(',')}`);
-check('v6 候选完成 TCP 探测后连接仍成功（每轮 101）',
-    v6runs.every((r) => r.status === 101),
-    v6runs.map((r) => `status=${r.status} probed=${[...r.probed].join('|')}`).join(' ;; '));
+    v6FallbackProbed.every((h) => /^[0-9a-fA-F:]+$/.test(h) && h.split(':').length >= 3),
+    `v6probed=${v6FallbackProbed.sort().join(',')}`);
+
+// 纯 IPv6 反代池（域名只有 AAAA、确认无 A 记录）→ 直接优先走 IPv6
+env.PROXY_IP = V6ONLY_DOMAIN;
+const v6OnlyPoolRun = await runConnection();
+env.PROXY_IP = V6_DOMAIN;
+const v6OnlyPoolProbed = [...v6OnlyPoolRun.probed];
+check('纯 IPv6 反代池（仅 AAAA）：直接优先走 IPv6 并连通成功',
+    v6OnlyPoolRun.status === 101
+    && v6OnlyPoolProbed.length > 0
+    && v6OnlyPoolProbed.every((h) => V6_AAAA.includes(h)),
+    `status=${v6OnlyPoolRun.status} probed=${v6OnlyPoolProbed.join(',')}`);
 
 // ── 阶段 D：地区隔离（面板按 @地区 锚定的两条域名 + wk 指定地区）
 //    KV 里放两个带 @地区标签的条目；wk=KR 时必须只解析/抽取 KR 域名解析出的池，绝不混入 SG；
@@ -702,6 +723,39 @@ check('抽取条数 env：超上限按批次窗口钳制（> 默认 6 且 ≤ 15
     drawnOf(clampedDraw) !== null && drawnOf(clampedDraw) > 6 && drawnOf(clampedDraw) <= 15,
     `drawn=${drawnOf(clampedDraw)} logs=${clampedDraw.logs.filter((l) => l.includes('drawing')).join(' | ')}`);
 check('抽取条数 env：钳制后仍连通', clampedDraw.status === 101, `status=${clampedDraw.status}`);
+
+// ── 阶段 K：直连竞速路径的地址族优先级（IPv4 优先、IPv6 仅作兜底）──
+//    目标为双栈域名且非 Cloudflare 目标 → 默认模式走直连竞速（connectWithDirectRaceDial）。
+//    断言：IPv4 可用时先拨 IPv4 且 IPv6 不参与竞速；IPv4 全部不通时才降级到 IPv6 并成功。
+out(`— 阶段 K：直连竞速 ${DIRECT_DOMAIN}（A ${DIRECT_A.length} 条 + AAAA ${DIRECT_AAAA.length} 条）— IPv4 优先 / IPv6 兜底 —`);
+const directV4Run = await runConnection('', DIRECT_DOMAIN, CONN_WAIT_MS);
+const directWinnerLog = (run) => run.logs.find((l) => l.includes('direct race dial winner:')) || '';
+check('直连竞速：IPv4 可用时只拨 IPv4 批次并胜出（IPv6 不参与首包竞速）',
+    directV4Run.status === 101
+    && DIRECT_A.some((ip) => directWinnerLog(directV4Run).includes(ip))
+    && [...directV4Run.probed].every((h) => !DIRECT_AAAA.includes(h)),
+    `status=${directV4Run.status} winner=${directWinnerLog(directV4Run)} probed=${[...directV4Run.probed].join(',')}`);
+
+for (const ip of DIRECT_A) FAILING.add(ip);
+const directV6Run = await runConnection('', DIRECT_DOMAIN, CONN_WAIT_MS);
+for (const ip of DIRECT_A) FAILING.delete(ip);
+const directV6Probed = [...directV6Run.probed].filter((h) => h.includes(':'));
+check('直连竞速：IPv4 全部不通时降级到 IPv6 批次并成功连通',
+    directV6Run.status === 101
+    && DIRECT_AAAA.some((ip) => directWinnerLog(directV6Run).includes(ip))
+    && directV6Probed.length > 0
+    && directV6Probed.every((h) => DIRECT_AAAA.includes(h)),
+    `status=${directV6Run.status} winner=${directWinnerLog(directV6Run)} probed=${[...directV6Run.probed].join(',')}`);
+
+// 纯 IPv6 目标（DNS 只有 AAAA、确认无 A 记录）→ 直接用 IPv6，不需要先等 IPv4 失败
+const directV6OnlyRun = await runConnection('', DIRECT_V6ONLY_DOMAIN, CONN_WAIT_MS);
+const directV6OnlyProbed = [...directV6OnlyRun.probed];
+check('直连竞速：纯 IPv6 目标（仅 AAAA）直接优先走 IPv6 并成功',
+    directV6OnlyRun.status === 101
+    && DIRECT_V6ONLY_AAAA.some((ip) => directWinnerLog(directV6OnlyRun).includes(ip))
+    && directV6OnlyProbed.length > 0
+    && directV6OnlyProbed.every((h) => DIRECT_V6ONLY_AAAA.includes(h)),
+    `status=${directV6OnlyRun.status} winner=${directWinnerLog(directV6OnlyRun)} probed=${directV6OnlyProbed.join(',')}`);
 
 // ── 并发总账（整场，含慢候选阶段）──
 //    这条是「探测窗口限流」的兜底：任何一条路径退回到「一次性全发」（大池 6 条、v6 池 6 条），
