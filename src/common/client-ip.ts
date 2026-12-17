@@ -15,14 +15,24 @@
  */
 import { isBareIPv4, isBareIPv6 } from '@utils';
 
+/** IP 请求头值 → 裸 IP：去空白与 IPv6 方括号（RFC 3986 字面量形式） */
+function headerIp(value: string | null): string {
+    return (value ?? '').trim().replace(/^\[|\]$/g, '');
+}
+
 /** 取出并校验客户端 IP；无法识别时返回 `''`（调用方必须按「没有 IP」处理） */
 export function clientIp(request: Request): string {
-    const raw = request.headers.get('CF-Connecting-IP');
-    if (!raw) return '';
+    const ip = headerIp(request.headers.get('CF-Connecting-IP'));
+    const isIPv4 = isBareIPv4(ip);
+    if (!isIPv4 && !isBareIPv6(ip)) return '';
 
-    // IPv6 允许以方括号形式出现（RFC 3986 字面量），校验前去掉
-    const ip = raw.trim().replace(/^\[|\]$/g, '');
-    if (!ip) return '';
+    // Pseudo IPv4 = Overwrite Headers：IPv6 客户端的 CF-Connecting-IP 是 240.0.0.0/4（Class E）
+    // 伪 IPv4（按 IPv6 哈希，不同 IPv6 会撞进同一限流/黑名单键），真实地址在 CF-Connecting-IPv6；
+    // 能取回就优先它。Add Header 模式不改 CF-Connecting-IP（只另加 CF-Pseudo-IPv4），走不到这里。
+    if (isIPv4 && Number(ip.split('.')[0]) >= 240) {
+        const real = headerIp(request.headers.get('CF-Connecting-IPv6'));
+        if (isBareIPv6(real)) return real;
+    }
 
-    return isBareIPv4(ip) || isBareIPv6(ip) ? ip : '';
+    return ip;
 }

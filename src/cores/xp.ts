@@ -51,21 +51,21 @@ type XpXmuxValue = number | string;
 type XpXmux = Record<string, XpXmuxValue>;
 
 /**
- * 出厂预设（按业主指定）：**封顶连接数**形状 —— `maxConnections: "2-3"` + `maxConcurrency: 0`，
- * 即每 2~3 条底层 H2 连接承载全部代理连接，底层连接数封顶 3，`maxConcurrency` 不生效。
+ * 出厂预设（按业主指定）：**封顶连接数**形状 —— `maxConnections: "1-4"` + `maxConcurrency: 0`，
+ * 即每 1~4 条底层 H2 连接承载全部代理连接，底层连接数封顶 4，`maxConcurrency` 不生效。
  *
  * 形态（改值前务必读懂，这组不是「按并发数自动开连接」的形状）：
- *   - `maxConnections: "2-3"` + `maxConcurrency: 0`：内核在 2~3 条底层 H2 连接之间随机取值封顶，
+ *   - `maxConnections: "1-4"` + `maxConcurrency: 0`：内核在 1~4 条底层 H2 连接之间随机取值封顶，
  *     多条并发代理连接复用这同一批底层连接。内核里这两项互斥，`0` 即「该项不生效」。
  *   - `cMaxReuseTimes: 0`：不复用次数上限。
- *   - `hMaxRequestTimes: "9-16"` / `hMaxReusableSecs: "560-590"`：每条底层连接复用 9~16 次、
+ *   - `hMaxRequestTimes: "8-16"` / `hMaxReusableSecs: "560-590"`：每条底层连接复用 8~16 次、
  *     最多存活 560~590 秒。**两个范围值都是内核在区间内随机取值**，作用是错峰，不要改成定值。
- *   - `hKeepAlivePeriod: 6`：客户端每 6 秒发一次 H2 PING。
+ *   - `hKeepAlivePeriod: 9`：客户端每 9 秒发一次 H2 PING。
  *
  * 与该组相伴的取舍（业主已知并保留，不是笔误）：
  *   ① 底层连接数封顶很紧：单条连接被边缘/中间盒回收时，受影响的代理连接比例很高
  *      （连接数越少，单点回收的冲击越集中）；
- *   ② `hKeepAlivePeriod: 6` 只保活「底层 H2 连接」，**不会**刷新 Worker 侧的空闲计时
+ *   ② `hKeepAlivePeriod: 9` 只保活「底层 H2 连接」，**不会**刷新 Worker 侧的空闲计时
  *      （PING 不产生 POST body 字节）。空闲断流是另一条线：`XP_IDLE_TIMEOUT_S`，默认 39。
  * 想回到「按并发数自动开新连接」的形态（Xray 官方形状）只需用 env 覆盖
  * （值覆盖预设，不需要改代码）：
@@ -76,11 +76,11 @@ type XpXmux = Record<string, XpXmuxValue>;
  */
 const XP_XMUX_PRESET: XpXmux = {
     maxConcurrency: 0,
-    maxConnections: '2-3',
+    maxConnections: '1-4',
     cMaxReuseTimes: 0,
-    hMaxRequestTimes: '9-16',
+    hMaxRequestTimes: '8-16',
     hMaxReusableSecs: '560-590',
-    hKeepAlivePeriod: 6
+    hKeepAlivePeriod: 9
 };
 
 /** 解析单个值：纯数字 → number；`a-b`（a ≤ b）→ 原样字符串范围；其它 → null（非法） */
@@ -114,7 +114,7 @@ let xmuxCache: { raw: string; value: XpXmux | undefined } | null = null;
  *     也不能因为一个拼写错误就静默下发一份用户以为改过的配置）。
  *
  * 互斥的那一对怎么覆盖（语义见上面预设的形态说明，这里只给写法）：
- * 想封顶连接数 → `maxConnections=2-3,maxConcurrency=0`（与当前预设同形）；
+ * 想封顶连接数 → `maxConnections=1-4,maxConcurrency=0`（与当前预设同形）；
  * 想按并发数自动开新连接 → `maxConcurrency=16-32,maxConnections=0`（Xray 官方形状）。
  */
 function buildXpXmux(): XpXmux | undefined {

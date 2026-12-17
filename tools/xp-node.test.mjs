@@ -560,23 +560,23 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
     // ── (g) 连接复用（XMUX）：env XP_XMUX 三份输出 + 一份必须缺席
     // 契约来源：Xray 文档 XHTTPObject 的 extra.xmux（camelCase、六项写全）；
     //          mihomo v1.19.23+ 的 xhttp-opts.reuse-settings（kebab-case、Range 字段是字符串）。
-    // 预设值 = 封顶连接数形状（按业主指定）：maxConnections 2~3 条底层连接承载全部代理连接、
-    // maxConcurrency 不生效、复用次数与存活时长都用范围随机错峰、客户端每 6s 发 H2 PING。
+    // 预设值 = 封顶连接数形状（按业主指定）：maxConnections 1~4 条底层连接承载全部代理连接、
+    // maxConcurrency 不生效、复用次数与存活时长都用范围随机错峰、客户端每 9s 发 H2 PING。
     const XP_XMUX_PRESET = {
         maxConcurrency: 0,
-        maxConnections: '2-3',
+        maxConnections: '1-4',
         cMaxReuseTimes: 0,
-        hMaxRequestTimes: '9-16',
+        hMaxRequestTimes: '8-16',
         hMaxReusableSecs: '560-590',
-        hKeepAlivePeriod: 6
+        hKeepAlivePeriod: 9
     };
     const MIHOMO_PRESET = {
         'max-concurrency': '0',
-        'max-connections': '2-3',
+        'max-connections': '1-4',
         'c-max-reuse-times': '0',
-        'h-max-request-times': '9-16',
+        'h-max-request-times': '8-16',
         'h-max-reusable-secs': '560-590',
-        'h-keep-alive-period': 6
+        'h-keep-alive-period': 9
     };
     const xmuxOf = (node) => extraOf(node)?.xmux ?? null;
     const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -608,7 +608,7 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
         JSON.stringify(clashXmuxX.map((p) => p.xpOpts?.['reuse-settings'])));
 
     // 覆盖语义：预设先铺满、再按 k=v 覆盖 —— 否则「只写一项」会让内核把其余项当 0（官方 WARNING）
-    // 覆盖项挑的是预设里**不是** `2-3` 的键：预设本身就是 maxConnections=2-3，
+    // 覆盖项挑的是预设里**不是** `1-4` 的键：预设本身就是 maxConnections=1-4，
     // 用它当覆盖键等于测不出「覆盖是否生效」，所以换成 maxConcurrency 与 hMaxReusableSecs。
     const customX = load('raw-xmux-custom').nodes.filter(isXp);
     check('XP_XMUX=maxConcurrency=4,hMaxReusableSecs=600：只覆盖指定项，其余保持预设',
