@@ -134,7 +134,7 @@ export function probePrivacyPadding(chunk: ArrayBuffer, state: PrivacyProbe): Ar
  * 注意口径：计数是**每 isolate** 的（同一 isolate 内共享，不同 isolate 各自记账），
  * 所以它不是全局并发上限；env 设 `0` 或非法值都回退默认值（永不表示"禁止连接"）。
  */
-const WS_MAX_CONNECTIONS_DEFAULT = 128;
+const WS_MAX_CONNECTIONS_DEFAULT = 66;
 /** 「连接上限只在 env 变化时打一条」的闸门（与伪装熔断预算、会话看门狗共用同一实现） */
 const connLimitGate = createSignatureGate();
 

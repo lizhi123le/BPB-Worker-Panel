@@ -3177,17 +3177,40 @@ export async function resolveTargetDNS(domain: string): Promise<DnsResult> {
     return await resolveDNS(domain, false);
 }
 
-/** 目标是否由 Cloudflare 承载：IP 字面量直接判段，域名解析后 A / AAAA 任一命中 CF 网段即为真。
- *  解析失败或解析不到地址 → false（首跳按直连目标处理）。
- *  注意：误判不会导致断流 —— 池虽然从首跳消失，但仍留在回退阶梯里兜底。 */
-export async function isCloudflareTarget(address: string): Promise<boolean> {
+export interface CloudflareTargetInfo {
+    /** 是否由 Cloudflare 承载（IP 字面量直接判段，域名 A / AAAA 任一命中 CF 网段） */
+    isCF: boolean;
+    /** CF 目标是否只有 IPv4（无可用的 AAAA 记录）：这类目标遇到 IPv6 出口反代会走入死胡同 */
+    isIPv4Only: boolean;
+}
+
+/**
+ * 目标分类（单次解析同时给出 CF 判定与是否纯 IPv4）：
+ *  - IPv4 字面量：命中 CF 网段即 isCF=true 且天然 isIPv4Only=true；
+ *  - IPv6 字面量：命中 CF 网段即 isCF=true，isIPv4Only=false；
+ *  - 域名：A/AAAA 任一命中 CF 即 isCF；仅当 isCF 且解析结果没有任何 AAAA 才是 isIPv4Only。
+ * 解析失败或空地址 → 全 false（首跳按直连目标处理）。
+ * 注意：误判不会导致断流 —— 池虽然从首跳消失，但仍留在回退阶梯里兜底。
+ */
+export async function classifyCloudflareTarget(address: string): Promise<CloudflareTargetInfo> {
     const clean = (address || '').trim();
-    if (!clean) return false;
-    if (ipv4ToInt(clean) !== null || ipv6ToWords(clean)) return isCloudflareIP(clean);
+    if (!clean) return { isCF: false, isIPv4Only: false };
+    if (ipv4ToInt(clean) !== null) {
+        const isCF = isCloudflareIP(clean);
+        return { isCF, isIPv4Only: isCF };
+    }
+    if (ipv6ToWords(clean)) return { isCF: isCloudflareIP(clean), isIPv4Only: false };
     try {
         const { ipv4, ipv6 } = await resolveTargetDNS(clean);
-        return ipv4.some(isCloudflareIP) || ipv6.some(isCloudflareIP);
+        const isCF = ipv4.some(isCloudflareIP) || ipv6.some(isCloudflareIP);
+        return { isCF, isIPv4Only: isCF && ipv6.length === 0 };
     } catch {
-        return false;
+        return { isCF: false, isIPv4Only: false };
     }
+}
+
+/** 目标是否由 Cloudflare 承载：IP 字面量直接判段，域名解析后 A / AAAA 任一命中 CF 网段即为真。
+ *  解析失败或解析不到地址 → false（首跳按直连目标处理）。 */
+export async function isCloudflareTarget(address: string): Promise<boolean> {
+    return (await classifyCloudflareTarget(address)).isCF;
 }

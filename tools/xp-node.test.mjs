@@ -564,16 +564,16 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
     // maxConcurrency 不生效、复用次数与存活时长都用范围随机错峰、客户端每 9s 发 H2 PING。
     const XP_XMUX_PRESET = {
         maxConcurrency: 0,
-        maxConnections: '1-4',
-        cMaxReuseTimes: 0,
+        maxConnections: '2-3',
+        cMaxReuseTimes: '16-32',
         hMaxRequestTimes: '8-16',
         hMaxReusableSecs: '560-590',
         hKeepAlivePeriod: 9
     };
     const MIHOMO_PRESET = {
         'max-concurrency': '0',
-        'max-connections': '1-4',
-        'c-max-reuse-times': '0',
+        'max-connections': '2-3',
+        'c-max-reuse-times': '16-32',
         'h-max-request-times': '8-16',
         'h-max-reusable-secs': '560-590',
         'h-keep-alive-period': 9

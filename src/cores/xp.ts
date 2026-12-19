@@ -76,8 +76,8 @@ type XpXmux = Record<string, XpXmuxValue>;
  */
 const XP_XMUX_PRESET: XpXmux = {
     maxConcurrency: 0,
-    maxConnections: '1-4',
-    cMaxReuseTimes: 0,
+    maxConnections: '2-3',
+    cMaxReuseTimes: '16-32',
     hMaxRequestTimes: '8-16',
     hMaxReusableSecs: '560-590',
     hKeepAlivePeriod: 9

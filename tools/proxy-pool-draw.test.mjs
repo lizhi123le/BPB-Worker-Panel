@@ -57,6 +57,8 @@ const V6ONLY_DOMAIN = 'v6only-pool.example.net';
 const TARGET = 'ipv4.icanhazip.com';
 // 命中 Cloudflare 网段的目标域名（DoH 桩解析到 104.16.0.0/13），用于验证池首跳的目标识别路径
 const CF_TARGET = 'cf-target.example.com';
+// 同为 CF 目标但只有 A、没有 AAAA（IPv4-only）→ 默认模式应绕过反代池、官方池首跳
+const CF_V4ONLY_TARGET = 'cf-v4only-target.example.com';
 
 // 14 条候选：前 6 条「不通」（connect 立即失败），后 8 条「通」（3ms 建连）
 const POOL = Array.from({ length: 14 }, (_, i) => `10.20.0.${i + 1}`);
@@ -270,8 +272,10 @@ function dohRecordsFor(name) {
     if (n.includes('direct-v6only')) return { a: [], aaaa: DIRECT_V6ONLY_AAAA };
     // 阶段 H：6 条慢候选（首次建连 SLOW_MS）
     if (n.includes('slow-pool')) return { a: SLOW_POOL, aaaa: [] };
-    // 目标识别测试：解析到 Cloudflare 网段（104.16.0.0/13），首跳应走池
-    if (n.includes('cf-target')) return { a: ['104.16.0.1'], aaaa: [] };
+    // 目标识别测试：双栈 CF 目标（A + AAAA 均为 CF 网段）→ 首跳仍走反代池
+    if (n.includes('cf-target')) return { a: ['104.16.0.1'], aaaa: ['2606:4700:4700::1111'] };
+    // 纯 IPv4 CF 目标：没有 AAAA → 默认模式官方池首跳
+    if (n.includes('cf-v4only-target')) return { a: ['104.16.0.1'], aaaa: [] };
     return { a: dohIps, aaaa: [] };
 }
 globalThis.fetch = async (url) => {
@@ -576,10 +580,10 @@ check('留空 + wk=SG：抽到的候选来自内置池解析结果',
     builtinRun.probed.size > 0 && [...builtinRun.probed].every((ip) => BIG_POOL.includes(ip)),
     `probed=${[...builtinRun.probed].join(',')}`);
 
-// ── 阶段 G：指定地区 + 默认模式 + CF 目标 → 反代池优先于官方直连池
+// ── 阶段 G：指定地区 + 默认模式 + 双栈 CF 目标 → 反代池优先于官方直连池
 //    hasProxyPool 修好后，wk 非空时内置池也进入 needsTargetProbe 的池首跳候选：
 //    CF 目标必须先拨反代池，成功即不再拨官方池（官方池只作为回退阶梯的下一级）。
-out('— 阶段 G：清空配置 + ?wk=SG（默认模式）+ CF 目标，应由反代池首跳且官方池不抢跑 —');
+out('— 阶段 G：清空配置 + ?wk=SG（默认模式）+ 双栈 CF 目标，应由反代池首跳且官方池不抢跑 —');
 const cfRun = await runConnection('?wk=SG', CF_TARGET);
 check('默认模式 + CF 目标：目标识别命中 Cloudflare 网段，走池首跳',
     logs.some((l) => l.includes('target-check:') && l.includes('Cloudflare range, pool-first')),
@@ -615,6 +619,19 @@ check('CF 目标：没有 0 字节的首包写入（共享缓冲区未被多写�
 check('默认模式 + CF 目标：连接成功返回 101',
     cfRun.status === 101,
     `status=${cfRun.status}`);
+
+// ── 阶段 G2：纯 IPv4 CF 目标（只有 A / 无 AAAA）→ 默认模式官方池首跳
+//    反代 IP 可能是 IPv4 地址但实际 IPv6 落地，纯 IPv4 目标会走死；因此这类目标直接优先官方池。
+out('— 阶段 G2：?wk=SG（默认模式）+ 纯 IPv4 CF 目标，应由官方池首跳且不先碰反代池 —');
+const cfV4OnlyRun = await runConnection('?wk=SG', CF_V4ONLY_TARGET);
+check('纯 IPv4 CF 目标：目标识别为 IPv4-only，官方池首跳',
+    logs.some((l) => l.includes('target-check:') && l.includes('Cloudflare IPv4-only, official-pool-first')),
+    `logs=${logs.join(' | ')}`);
+check('纯 IPv4 CF 目标：官方 IP 池先拨号成功，不拨反代池',
+    logs.some((l) => l.includes('pool-first: CF official IP pool race dial'))
+    && !logs.some((l) => l.includes('pool-first: reverse-proxy pool race dial'))
+    && cfV4OnlyRun.status === 101,
+    `status=${cfV4OnlyRun.status} logs=${logs.join(' | ')}`);
 
 // ── 阶段 H：探测即预连接（约 +1.6s）──
 //    6 条候选**首次**建连都要 SLOW_MS 才成功，于是：

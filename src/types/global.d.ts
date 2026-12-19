@@ -44,7 +44,8 @@ declare global {
         //                     一个代理都没配则退化为直连目标首跳
         // proxyDegrade=true（面板显示名 Direct Target / 直连目标）→ 恒直连目标首跳
         // 两者皆 false（默认）→ 配了上游代理则上游代理首跳；否则解析目标：
-        //                     命中 CF 网段 → 池首跳（反代池 → 官方池），非 CF → 直连目标首跳
+        //                     命中 CF 网段 → 池首跳（纯 IPv4 CF 目标官方池优先，其它反代池优先），
+        //                     非 CF → 直连目标首跳
         // 首跳失败后统一按 上游代理 → 反代池 → CF 内置 IP 池 → 直连 回退
         proxyOnly?: boolean;
         proxyDegrade?: boolean;

@@ -1,4 +1,4 @@
-import { resolveDNS, resolveProxyIPPool, poolNeedsDns, filterReachableEntries, parseHostPort, stripRegionTag, DEFAULT_PROXY_IPS, resolveTargetDNS, isCloudflareTarget, ipv6ToBytes, isBareIPv4 } from '@utils';
+import { resolveDNS, resolveProxyIPPool, poolNeedsDns, filterReachableEntries, parseHostPort, stripRegionTag, DEFAULT_PROXY_IPS, resolveTargetDNS, classifyCloudflareTarget, ipv6ToBytes, isBareIPv4 } from '@utils';
 import { evictOldest, safeErrorMessage, randomUserAgent, base64EncodeUtf8, createSessionWatchdog, createSignatureGate, envNumber, connectTCP, WATCHDOG_INTERVAL_MS, type SessionWatchdog } from '@common';
 
 // 建连器解析统一在 @common#connectTCP：优先 request.fetcher.connect，回退运行时全局 connect，
@@ -1178,7 +1178,8 @@ export async function handleTCPOutBound(
     //                       用户显式配置的 customProxyPool（见下方判定）
     //   hasOfficialPool  —— CF 内置 / 面板配置的官方直连 IP 池（handlers.ts 归一化后写入 officialPool）
     //   默认（两者皆 false）→ 配了上游代理则上游代理首跳；否则按目标分类：
-    //                        目标命中 Cloudflare 网段 → 池首跳（反代池 → 官方池），否则直连目标首跳
+    //                        目标命中 Cloudflare 网段 → 池首跳（纯 IPv4 CF 目标官方池优先，
+    //                        其它 CF 目标反代池优先），否则直连目标首跳
     //   仅走代理（proxyOnly）→ 有代理则代理首跳（上游优先 → 反代池），失败不回退、直接断；
     //                          一个代理都没配则退化为直连目标首跳
     //   直连目标（proxyDegrade，面板显示名 Direct Target）→ 恒直连目标首跳，失败按同一阶梯回退
@@ -1318,6 +1319,24 @@ export async function handleTCPOutBound(
         }
     }
 
+    /**
+     * 首跳 socket 的关闭监听：正常情况下后端断开要顺带关掉客户端 WS；
+     * 但首字节超时 / 读错误会先由回退阶梯接管会话，旧 socket 关闭不能误关 WS。
+     * 返回的 release 负责在关闭旧 socket 前先标记「已进入回退」。
+     */
+    function watchFirstHopSocket(socket: Socket, label: string): () => void {
+        let fallbackStarted = false;
+        socket.closed
+            .catch(error => console.log(`${label} TCP socket closed error`, error))
+            .finally(() => {
+                if (!fallbackStarted) safeCloseWebSocket(webSocket);
+            });
+        return () => {
+            fallbackStarted = true;
+            try { socket.close?.(); } catch {}
+        };
+    }
+
     // 模式 1: prefix (NAT64) - 仅前端显式选择时使用（原逻辑不变，失败不回退）
     if (proxyMode === 'prefix') {
         try {
@@ -1342,7 +1361,7 @@ export async function handleTCPOutBound(
 
     // 首跳决策（池只在「目标确实由 Cloudflare 承载」时才做首跳）：
     //   默认     → 配了上游代理则上游代理首跳；否则先解析目标：
-    //              命中 Cloudflare 网段 → 池首跳（反代池优先 → 官方池）；否则直连目标首跳
+    //              CF 目标 → 池首跳（纯 IPv4 目标官方池优先，其它反代池优先）；非 CF → 直连目标首跳
     //   直连目标 → 恒直连目标首跳
     //   仅走代理 → 有代理（上游或反代池）则代理首跳；一个代理都没配则退化为直连目标首跳
     //
@@ -1355,9 +1374,17 @@ export async function handleTCPOutBound(
     const firstHopProxy = !proxyDegrade && (proxyOnly ? hasAnyProxy : hasUpstreamProxy);
     const hasAnyPool = hasProxyPool || hasOfficialPool;
     const needsTargetProbe = !proxyDegrade && !proxyOnly && !hasUpstreamProxy && hasAnyPool;
-    const targetIsCF = needsTargetProbe ? await isCloudflareTarget(originalAddress) : false;
+    const targetInfo = needsTargetProbe
+        ? await classifyCloudflareTarget(originalAddress)
+        : { isCF: false, isIPv4Only: false };
+    const targetIsCF = targetInfo.isCF;
     if (needsTargetProbe) {
-        log(`target-check: ${originalAddress} → ${targetIsCF ? 'Cloudflare range, pool-first' : 'non-Cloudflare, direct-first'}`);
+        const route = !targetIsCF
+            ? 'non-Cloudflare, direct-first'
+            : targetInfo.isIPv4Only
+                ? 'Cloudflare IPv4-only, official-pool-first'
+                : 'Cloudflare range, pool-first';
+        log(`target-check: ${originalAddress} → ${route}`);
     }
 
     // 仅走代理但一个代理都没配：退化为直连目标首跳（不再硬断，避免配置缺失直接不可用）
@@ -1398,16 +1425,14 @@ export async function handleTCPOutBound(
 
         if (proxySocket) {
             const activeSocket = proxySocket;
-            activeSocket.closed
-                .catch(error => console.log('proxy-first TCP socket closed error', error))
-                .finally(() => safeCloseWebSocket(webSocket));
+            const releaseProxyFirstSocket = watchFirstHopSocket(activeSocket, 'proxy-first');
 
             log(`proxy-first connected to ${originalAddress}:${originalPort}`);
             remoteSocket.value = activeSocket;
             // 传 retry 回调以便 FIRST_BYTE_TIMEOUT 超时触发回退（仅走代理时回调内直接断连）
             remoteSocketToWS(activeSocket, webSocket, VLResponseHeader, () => {
                 log(`proxy-first: no data within FIRST_BYTE_TIMEOUT, retrying fallback`);
-                try { activeSocket.close?.(); } catch {}
+                releaseProxyFirstSocket();
                 handleRetryConnection();
             }, log);
             return;
@@ -1429,40 +1454,51 @@ export async function handleTCPOutBound(
     if (needsTargetProbe && targetIsCF) {
         let poolSocket: Socket | null = null;
 
-        // 优先级：反代池 > 官方池
-        if (hasProxyPool) {
-            triedHops.add('pool');
-            try {
-                log(`pool-first: reverse-proxy pool race dial for ${originalAddress}:${originalPort}`);
-                const { socket } = await connectWithRaceDial(originalAddress, originalPort, rawClientData, log, fetcher, proxyPoolForDial, (s) => remoteSocket.track?.(s));
-                poolSocket = socket;
-            } catch (poolError) {
-                log(`pool-first reverse-proxy pool failed: ${safeErrorMessage(poolError)}`);
-            }
+        // IPv4-only CF 目标（如 t.co/x.com）优先走官方池：反代 IP 可能 IPv6 落地，
+        // 而目标没有 AAAA 记录，走反代池会被目标直接返回 IPv6 提示；
+        // 其它 CF 目标维持反代池优先，失败再回官方池。
+        const poolOrder: Array<'reverse-proxy' | 'official'> = [];
+        if (targetInfo.isIPv4Only) {
+            if (hasOfficialPool) poolOrder.push('official');
+            if (hasProxyPool) poolOrder.push('reverse-proxy');
+        } else {
+            if (hasProxyPool) poolOrder.push('reverse-proxy');
+            if (hasOfficialPool) poolOrder.push('official');
         }
-        if (!poolSocket && hasOfficialPool) {
-            triedHops.add('official');
-            try {
-                log(`pool-first: CF official IP pool race dial for ${originalAddress}:${originalPort}`);
-                // 与 retry 路径同口径：官方池不特殊化，走「探测 + 接管 → 批次兜底」
-                const { socket } = await connectWithRaceDial(originalAddress, originalPort, rawClientData, log, fetcher, officialPool, (s) => remoteSocket.track?.(s));
-                poolSocket = socket;
-            } catch (officialError) {
-                log(`pool-first CF official pool failed: ${safeErrorMessage(officialError)}`);
+        for (const hop of poolOrder) {
+            if (hop === 'reverse-proxy') {
+                triedHops.add('pool');
+                try {
+                    log(`pool-first: reverse-proxy pool race dial for ${originalAddress}:${originalPort}`);
+                    const { socket } = await connectWithRaceDial(originalAddress, originalPort, rawClientData, log, fetcher, proxyPoolForDial, (s) => remoteSocket.track?.(s));
+                    poolSocket = socket;
+                    break;
+                } catch (poolError) {
+                    log(`pool-first reverse-proxy pool failed: ${safeErrorMessage(poolError)}`);
+                }
+            } else {
+                triedHops.add('official');
+                try {
+                    log(`pool-first: CF official IP pool race dial for ${originalAddress}:${originalPort}`);
+                    // 与 retry 路径同口径：官方池不特殊化，走「探测 + 接管 → 批次兜底」
+                    const { socket } = await connectWithRaceDial(originalAddress, originalPort, rawClientData, log, fetcher, officialPool, (s) => remoteSocket.track?.(s));
+                    poolSocket = socket;
+                    break;
+                } catch (officialError) {
+                    log(`pool-first CF official pool failed: ${safeErrorMessage(officialError)}`);
+                }
             }
         }
 
         if (poolSocket) {
             const activeSocket = poolSocket;
-            activeSocket.closed
-                .catch(error => console.log('pool-first TCP socket closed error', error))
-                .finally(() => safeCloseWebSocket(webSocket));
+            const releasePoolFirstSocket = watchFirstHopSocket(activeSocket, 'pool-first');
 
             log(`pool-first connected to ${originalAddress}:${originalPort}`);
             remoteSocket.value = activeSocket;
             remoteSocketToWS(activeSocket, webSocket, VLResponseHeader, () => {
                 log('pool-first: no data within FIRST_BYTE_TIMEOUT, retrying fallback');
-                try { activeSocket.close?.(); } catch {}
+                releasePoolFirstSocket();
                 handleRetryConnection();
             }, log);
             return;
@@ -1480,16 +1516,14 @@ export async function handleTCPOutBound(
         log(`attempting direct race dial for ${originalAddress}:${originalPort}`);
         const { socket: tcpSocket, usedIp } = await connectWithDirectRaceDial(originalAddress, originalPort, rawClientData, log, fetcher, (s) => remoteSocket.track?.(s));
 
-        tcpSocket.closed
-            .catch(error => console.log('direct race dial TCP socket closed error', error))
-            .finally(() => safeCloseWebSocket(webSocket));
+        const releaseDirectFirstSocket = watchFirstHopSocket(tcpSocket, 'direct race dial');
 
         log(`direct race dial connected via ${usedIp}:${originalPort}`);
         remoteSocket.value = tcpSocket;
         // 关键对齐 cfnew：传 retry 回调，直连握手成功但 6s 首字节超时无数据时触发回退重试！
         remoteSocketToWS(tcpSocket, webSocket, VLResponseHeader, () => {
             log(`direct race dial: no data within FIRST_BYTE_TIMEOUT, retrying fallback`);
-            try { tcpSocket.close?.(); } catch {}
+            releaseDirectFirstSocket();
             handleRetryConnection();
         }, log);
         return;
@@ -1559,7 +1593,7 @@ const WS_SESSION_MAX_MB_DEFAULT = 900;
  *
  * ⚠️ 它是**全量下行**的上限，不分协议。
  */
-const WS_DOWNLINK_BPS_DEFAULT = 26 * 1024 * 1024;
+const WS_DOWNLINK_BPS_DEFAULT = 66 * 1024 * 1024;
 
 function sessionByteBudget(): number {
     return Math.floor(envNumber('WS_SESSION_MAX_MB', WS_SESSION_MAX_MB_DEFAULT, true) * 1024 * 1024);
@@ -1608,7 +1642,7 @@ function downlinkByteRate(): number {
  * 但它正是本保护要防的那种场景 —— 调大这三者中任意一个都要重新算这个乘积。
  * 另注意本上限还会被速率钳住（`min(速率, 容量)`），默认速率 26MiB/s > 3MiB，故实际上限就是 3MiB。
  */
-const WS_DOWNLINK_BURST_KB_DEFAULT = 3072;
+const WS_DOWNLINK_BURST_KB_DEFAULT = 1024;
 
 function downlinkBurstBytes(bytesPerSec: number): number {
     const kb = envNumber('WS_DOWNLINK_BURST_KB', WS_DOWNLINK_BURST_KB_DEFAULT, true);
@@ -2003,8 +2037,9 @@ async function remoteSocketToWS(
         if (hasIncomingData && !budgetExceeded) {
             log(`downlink error after ${(session.sent / 1024).toFixed(0)}KiB: ${safeErrorMessage(error)}`);
         }
-        // Don't close WS if retry is about to re-mount a new socket
-        if (!hasRetryFired) safeCloseWebSocket(webSocket);
+        // 首字节到达前的读错误会由下方统一触发 retry：这条 WS 必须留给新 socket 用
+        const retryPending = !hasIncomingData && !hasRetryFired && retry !== null;
+        if (!hasRetryFired && !retryPending) safeCloseWebSocket(webSocket);
     } finally {
         try { batcher.flush(); } catch {}
         try { reader?.releaseLock(); } catch {}
@@ -2016,6 +2051,7 @@ async function remoteSocketToWS(
 
     if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
     if (!hasIncomingData && !hasRetryFired && retry) {
+        hasRetryFired = true;
         log(`retry`);
         retry();
     }
@@ -2071,7 +2107,7 @@ export function runWsCleanupHooks(webSocket: WebSocket): void {
  *   - `WS_MAX_SESSION_S`  899s：单连接最长存活 ≈15 分钟 → 强制换一条新连接。
  * 两者都可 env 覆盖，**显式 0 = 关闭该保护**（与其它 WS_* 旋钮同一套 envNumber 语义）。
  */
-const WS_IDLE_TIMEOUT_S_DEFAULT = 599;
+const WS_IDLE_TIMEOUT_S_DEFAULT = 39;
 const WS_MAX_SESSION_S_DEFAULT = 899;
 
 /** 按连接登记看门狗。用 WeakMap：连接被回收时登记项自动消失，不需要显式遍历清理 */
