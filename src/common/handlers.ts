@@ -1080,17 +1080,17 @@ export async function getURLConfigs() {
         // 在节点备注上显式告警；不改动生成语义（是否使用由用户决定）。
         config.hash = isTLS ? remark : `${remark} ⚠️明文(无TLS)`;
 
+        const ed = pickEarlyData(usedEds);
         if (isXp) {
-            // XHTTP 没有 WS 的 early-data 语义：ed 只对 ws 传输有效，写进 xhttp 节点是无意义参数，
-            // 因此这里不抽 ed（也就不占用 usedEds 池，WS 节点的 ed 分配与镜像行为保持不变）。
-            config.searchParams.append('path', buildXpNodePath(globalThis.settings.randomPath, usedPaths));
+            // 与其它协议一致：路径后紧跟 `?ed=<阈值>`（如 `/order?ed=2557`）。
+            // ed 与 WS 共用 usedEds 池无放回抽取，保证同一份订阅内跨传输也不重复。
+            config.searchParams.append('path', `${buildXpNodePath(globalThis.settings.randomPath, usedPaths)}?ed=${ed}`);
             config.searchParams.append('mode', XP_MODE);
         } else {
             // 对齐 cfnew：ed 从共享的 usedEds 池无放回抽取（2048..2560 闭区间，513 个取值），
             // 保证同一份订阅内任意两个节点的 ed 两两不同（独立随机会有明显重复率），同时仍消除固定长度指纹。
             // 下限不再取更低：ed 是「首包长度阈值」而非缓冲区大小，首包超过它就直接不启用 Early Data（丢 0-RTT），
             // 而本项目自身的 0xED7F 首包填充有 64..2048 字节，低阈值会让连接大概率退化为非 0-RTT。
-            const ed = pickEarlyData(usedEds);
             config.searchParams.append('path', `${generateWsPath(usedPaths)}?ed=${ed}`);
         }
 

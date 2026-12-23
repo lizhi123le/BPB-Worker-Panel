@@ -331,6 +331,11 @@ if (!allOk) {
     const wsVlessOf = (nodes) => nodes.filter((node) => node.protocol === 'vless' && node.transport === 'ws');
     const nodeKey = (node) => `${node.host}:${node.port}`;
     const stripEd = (path) => path.replace(/\?ed=\d+$/, '');
+    const edOf = (path) => {
+        const m = /\?ed=(\d+)$/.exec(path);
+        return m ? Number(m[1]) : null;
+    };
+    const inEdRange = (ed) => Number.isInteger(ed) && ed >= 2048 && ed <= 2560;
 
     // ── (a) 关闭开关：raw 输出与 xhttp 无关（回归钉）
     const off = load('raw-off');
@@ -382,27 +387,38 @@ if (!allOk) {
             Object.entries(EXPECTED_XPADDING).every(([key, value]) => extra[key] === value)),
         JSON.stringify(extras));
 
-    check('randomPath=true：XHTTP 路径是 1-3 段字典随机路径且不带 ?ed=',
-        onX.length > 0 && onX.every((node) => DICT_PATH_RE.test(node.path) && !node.path.includes('?')),
+    check('randomPath=true：XHTTP 路径是 1-3 段字典随机路径 + ?ed=（与其它协议同形）',
+        onX.length > 0 && onX.every((node) => DICT_PATH_RE.test(stripEd(node.path)) && inEdRange(edOf(node.path))),
         JSON.stringify(onX.map((n) => n.path)));
-    check('randomPath=true：同一次生成内 XHTTP 路径两两不同',
-        new Set(onX.map((n) => n.path)).size === onX.length,
-        JSON.stringify(onX.map((n) => n.path)));
+    check('randomPath=true：同一次生成内 XHTTP 路径与 ed 两两不同',
+        new Set(onX.map((n) => stripEd(n.path))).size === onX.length &&
+            new Set(onX.map((n) => edOf(n.path))).size === onX.length,
+        JSON.stringify(onX.map((n) => ({ path: n.path, ed: edOf(n.path) }))));
     check('randomPath=true：XHTTP 路径与 WS 路径互不撞车（共用 usedPaths）',
-        onX.every((node) => !new Set(onVlWs.map((n) => stripEd(n.path))).has(node.path)),
+        onX.every((node) => !new Set(onVlWs.map((n) => stripEd(n.path))).has(stripEd(node.path))),
         JSON.stringify({ xhttp: onX.map((n) => n.path), ws: onVlWs.map((n) => stripEd(n.path)) }));
+    check('raw 订阅开启 XHTTP：所有节点（WS + XHTTP）都带 ?ed= 且 ed 在 2048..2560 内并两两不同',
+        on.nodes.length > 0 &&
+            on.nodes.every((node) => inEdRange(edOf(node.path))) &&
+            new Set(on.nodes.map((node) => edOf(node.path))).size === on.nodes.length,
+        JSON.stringify(on.nodes.map((n) => ({ remark: n.remark, type: n.transport, ed: edOf(n.path) }))));
 
     // ── (b2) randomPath=false：路径收敛到根路径
     const fixed = load('raw-fixed');
     const fixedX = fixed.nodes.filter(isXp);
     const fixedWs = wsVlessOf(fixed.nodes);
     check('randomPath=false 且开启 XHTTP：仍生成 XHTTP 节点', fixedX.length > 0, `xhttp=${fixedX.length}`);
-    check('randomPath=false：XHTTP 路径固定为根路径 /（且不带 ed 参数）',
-        fixedX.length > 0 && fixedX.every((node) => node.path === '/'),
+    check('randomPath=false：XHTTP 路径固定为根路径 / + ?ed=（与其它协议同形）',
+        fixedX.length > 0 && fixedX.every((node) => stripEd(node.path) === '/' && inEdRange(edOf(node.path))),
         JSON.stringify(fixedX.map((n) => n.path)));
     check('randomPath=false：WS 路径同为根路径（对照，证明开关确实生效）',
         fixedWs.length > 0 && fixedWs.every((node) => stripEd(node.path) === '/'),
         JSON.stringify(fixedWs.map((n) => n.path)));
+    check('randomPath=false：XHTTP 与 WS 节点的 ed 仍两两不同（共用 usedEds）',
+        fixed.nodes.length > 0 &&
+            fixed.nodes.every((node) => inEdRange(edOf(node.path))) &&
+            new Set(fixed.nodes.map((node) => edOf(node.path))).size === fixed.nodes.length,
+        JSON.stringify(fixed.nodes.map((n) => ({ remark: n.remark, type: n.transport, ed: edOf(n.path) }))));
 
     // ── (b2) 旧 KV 字段名迁移：xhttpConfigs → xpConfigs ──
 const legacyX = load('raw-legacy').nodes.filter(isXp);
