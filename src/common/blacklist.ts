@@ -1,4 +1,5 @@
 import { evictOldest, KV_READ_TIMEOUT_MS, withTimeout } from "@common";
+import { logger } from "./logger";
 
 /**
  * 永久黑名单 — IP 累计违规超过阈值后永久封禁（内存缓存 + KV 持久化）。
@@ -72,7 +73,7 @@ async function readPermanentBlacklist(kv: KVNamespace): Promise<Set<string> | nu
         evictOldest(fresh, BLACKLIST_MAX_ENTRIES);
         return fresh;
     } catch (e) {
-        console.warn('[永久黑名单] KV 读取失败:', (e as Error)?.message ?? String(e));
+        logger.warn('[永久黑名单] KV 读取失败:', (e as Error)?.message ?? String(e));
         return null;
     }
 }
@@ -138,7 +139,7 @@ export async function recordViolationAndMaybeBan(
                 const raw = await withTimeout(kv.get(key), KV_READ_TIMEOUT_MS, 'KV 违规计数读取');
                 record.count = Math.max(record.count, raw ? (Number(raw) || 0) : 0);
             } catch (e) {
-                console.warn('[永久黑名单] KV 违规计数读取失败，按内存计数继续:', (e as Error)?.message ?? String(e));
+                logger.warn('[永久黑名单] KV 违规计数读取失败，按内存计数继续:', (e as Error)?.message ?? String(e));
             }
         }
 
@@ -174,7 +175,7 @@ export async function recordViolationAndMaybeBan(
             if (!blacklistLoaded) {
                 const refreshed = await readPermanentBlacklist(kv);
                 if (!refreshed) {
-                    console.warn(`[永久黑名单] IP ${ip} 累计违规 ${currentCount} 次，但黑名单未成功载入，跳过黑名单写回，避免覆写既有封禁`);
+                    logger.warn(`[永久黑名单] IP ${ip} 累计违规 ${currentCount} 次，但黑名单未成功载入，跳过黑名单写回，避免覆写既有封禁`);
                     return;
                 }
                 blacklist = refreshed;
@@ -191,10 +192,10 @@ export async function recordViolationAndMaybeBan(
                 withTimeout(kv.put(BLACKLIST_KV_KEY, JSON.stringify([...blacklist])), 2000, 'KV 黑名单写入')
                     .catch(() => {})
             );
-            console.warn(`[永久黑名单] IP ${ip} 累计违规 ${currentCount} 次，已加入永久黑名单`);
+            logger.warn(`[永久黑名单] IP ${ip} 累计违规 ${currentCount} 次，已加入永久黑名单`);
         }
     } catch (err) {
-        console.warn('[永久黑名单] 记录违规失败:', (err as Error)?.message ?? String(err));
+        logger.warn('[永久黑名单] 记录违规失败:', (err as Error)?.message ?? String(err));
     }
 }
 

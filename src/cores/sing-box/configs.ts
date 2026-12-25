@@ -3,13 +3,12 @@ import { buildDNS, retargetDnsDetour } from './dns';
 import { buildRoutingRules, buildBlockAndBypassRules, buildBaseRoutingRules } from './routing';
 import { buildChainOutbound, buildCleanProxyOutbound, buildUrlTest, buildWarpOutbound, buildWebsocketOutbound, redrawChainEarlyData } from './outbounds.js';
 import { Outbound, WireguardEndpoint, Config } from '#types/sing-box';
-import { buildEntryPortMap, getConfigItems, cleanProxyEntries, generateRemark, generateWsPath, isHttps, getProtocols, pickEarlyData, resetRemarkCounter, prependUpstreamItem, portsForHost, appendCleanProxyNodes, concatIf, omitEmpty, getChainExplicitEarlyData, enumerateXpNodes, remarkKeyOf } from '@utils';
-// XHTTP 节点路径与 raw URI / Xray / Clash 侧共用同一份实现（随机路径规则只允许有一个来源）
-import { buildXpNodePath } from '@cores/xp';
+import { buildEntryPortMap, getConfigItems, cleanProxyEntries, generateRemark, generateWsPath, isHttps, getProtocols, pickEarlyData, resetRemarkCounter, prependUpstreamItem, portsForHost, appendCleanProxyNodes, concatIf, omitEmpty, getChainExplicitEarlyData } from '@utils';
 import { buildMixedInbound, tun } from './inbounds';
 import { buildAclSingbox, ACL_BUILTIN_GROUP_TAGS, loadAclTemplateWithFallback } from '../acl-template';
 import { configJsonResponse } from '@common';
 import { DEFAULT_ACL_TEMPLATE_URL } from '../../common/defaults';
+import { logger, normalizeLogLevel } from '@logger';
 
 async function buildConfig(
     outbounds: Outbound[],
@@ -21,11 +20,12 @@ async function buildConfig(
     isChain: boolean
 ): Promise<Config> {
     const { logLevel } = globalThis.settings;
+    const sbLogLevel = normalizeLogLevel(logLevel);
 
     const config: Config = {
         log: {
-            disabled: logLevel === "none",
-            level: logLevel === "none" ? undefined : logLevel === "warning" ? "warn" : logLevel,
+            disabled: sbLogLevel === "none",
+            level: sbLogLevel === "none" ? undefined : sbLogLevel === "warning" ? "warn" : sbLogLevel,
             timestamp: true
         },
         dns: await buildDNS(isWarp, isChain),
@@ -97,11 +97,8 @@ export async function getSbCustomConfig(isFragment: boolean): Promise<Response> 
     const {
         outProxy,
         ports,
-        randomPath,
-        xpConfigs,
         upstreamParams: { upstreamServer, upstreamPort }
     } = globalThis.settings;
-    const { _VL_ } = globalThis.dict;
     const protocols = getProtocols();
     const items = await getConfigItems(isFragment);
     const entryPortMap = buildEntryPortMap();
@@ -123,20 +120,12 @@ export async function getSbCustomConfig(isFragment: boolean): Promise<Response> 
     const proxyTags: string[] = [];
     const chainTags: string[] = [];
     const outbounds: Outbound[] = [];
-    // XHTTP 节点单独记账：进 ✅ Selector 与 ACL 模板分组，但**不进** proxyTags（不参与 urltest）
-    const xpTags: string[] = [];
-    // 每个 (地址, 端口) 的 VLESS 备注：XHTTP 节点复用同一个基准名，不额外消耗 generateRemark 的编号
-    const vlRemarks = new Map<string, string>();
-
-
-
+    // 说明：本端不生成 XHTTP 节点（理由见下方「不生成 XHTTP 节点」注释段），
+    // 因此这里不再需要 xpTags（XHTTP 分组记账）与 vlRemarks（XHTTP 复用备注编号）两张表。
     const selectorTags = concatIf(["最佳延迟 🚀"], isChain, "🔗 最佳延迟 🚀");
 
     // 按 cleanIPs 的输入顺序遍历：普通地址生成 VLESS/Trojan 节点，代理条目生成独立 socks/http(s) 节点
     //（只做节点：不设 detour、不进链式分支）
-    //
-    // XHTTP 节点在单节点循环之后再补一趟（见下方），原因与 Xray / Clash 端一致：
-    // 在循环内插队会消耗 generateRemark 的编号，把既有 WS / 链式节点的备注整体顶后一位。
     for (const item of items) {
         if (item.kind === 'proxy') {
             appendCleanProxyNodes([item.value], outbounds, proxyTags, selectorTags, buildCleanProxyOutbound);
@@ -152,8 +141,6 @@ export async function getSbCustomConfig(isFragment: boolean): Promise<Response> 
                 if ((port === upstreamPort) !== (host === upstreamServer)) continue;
 
                 const tag = generateRemark(port, host, protocol, isFragment, false);
-                // 记下 VLESS 的备注供第二趟 XHTTP 节点复用（协议可能只有 Trojan，故按协议判定）
-                if (protocol === _VL_) vlRemarks.set(remarkKeyOf(host, port), tag);
                 const outbound = buildWebsocketOutbound(protocol, tag, host, port, generateWsPath(usedPaths), isFragment, pickEarlyData(usedEds));
 
                 outbounds.push(outbound);
@@ -179,47 +166,22 @@ export async function getSbCustomConfig(isFragment: boolean): Promise<Response> 
         }
     }
 
-    // XHTTP 节点（可选）：sing-box 内核没有原生 xhttp v2ray transport
-    // （SagerNet/sing-box 到 1.13/1.14 的 transport 只有 http/ws/quic/grpc/httpupgrade；
-    //  社区 PR 被直接关闭，只有 shtorm-7/sing-box-extended 这类分叉实现），
-    // 而它解析到未知 transport 会**整份配置报错**而不是跳过该节点 —— 直接下发 `type: "xhttp"` 等于让订阅不可用。
+    // sing-box 端**不生成** XHTTP 节点（此处曾按 cfnew-panel 的做法派生出「XHTTP 走 WS 传输」的
+    // 等价节点，现已删除）：
     //
-    // 处理方式与 cfnew-panel（src/singbox.mjs nodeOutbound）一致：**用 WS 传输接入同一个 Worker**。
-    // 依据是服务端事实 —— WS 与 XHTTP 是同一份 VLESS 首包、同一套 UUID 鉴权，Worker 的 WS 升级分支
-    // 对路径只要求「根路径 / 管理员路径 / 伪装路径池」，而 XHTTP 节点路径正是从同一个池里抽的。
-    // 于是这里复用 buildWebsocketOutbound 生成等价节点：path 用 XHTTP 节点的路径、ed 仍从池里无放回抽，
-    // 节点备注保留 ` XHTTP` 后缀以便用户在客户端里分辨来源。
+    // 1. 该派生节点与同地址的 WS 节点是**同一个出口**：同一个 host:port、同一个 Host/SNI/TLS、
+    //    同一套 VLESS 首包与 UUID 鉴权，路径也都从同一个伪装路径池里抽（只补了 ` XHTTP` 后缀）。
+    //    用户在 sing-box 里选哪一条，实际走的都是 Worker 的 WS 入站 —— 多出来的只是 id 不同、
+    //    没有任何功能差异的重复条目。而 XHTTP 与 WS 真正的差异（HTTP POST / H2 复用 / XMUX）
+    //    sing-box 一概无法表达，所以这份「XHTTP 节点」在 sing-box 里注定是名不副实的。
+    // 2. 它不是 xhttp transport（SagerNet/sing-box 主线只认 http / ws / quic / grpc / httpupgrade，
+    //    解析到未知 type 会**整份配置报错**），所以也不能改成 type:"xhttp"。
+    // 3. 想走 XHTTP 的用户本来就有 ?app=xray 的 raw 订阅与 /sub/normal?app=xray 的 Xray JSON，
+    //    以及 mihomo（≥ v1.19.22）—— 那三份输出才是真正可用的 XHTTP。
     //
-    // 取舍与 Xray / Clash 端一致：
-    // - 只承载 VLESS；不生成链式（outProxy 链仍只作用于 WS 节点）；
-    // - 不进 urlTestTags（proxyTags），即不参与「最佳延迟」urltest：两种传输混进同一个延迟采样组
-    //   会改变既有 WS 节点组的切换行为；但会进 ✅ Selector 与 ACL 模板分组，否则 ACL 接管后不可选；
-    // - 分片订阅（isFragment=true）不生成。
-    // - **不写连接复用（XMUX）**：sing-box 既没有 xhttp transport，也没有 `reuse-settings` 概念
-    //   （它的 ws 传输是一条连接一次 upgrade，没有 H2/H3 多路复用开关）。env `XP_XMUX` 因此
-    //   只影响 raw URI / Xray JSON / mihomo 三份输出 —— 这不是遗漏，是这个内核没有对应语义，
-    //   硬塞一个未知字段只会让整份配置报错。
-    // R-08：枚举逻辑统一走 @utils#enumerateXpNodes，本端只负责渲染成 sing-box 出站。
-    if (xpConfigs === true && !isFragment) {
-        for (const plan of enumerateXpNodes({
-            items, entryPortMap, ports: totalPorts, vlRemarks,
-            upstreamServer, upstreamPort, isFragment,
-            nextPath: () => buildXpNodePath(randomPath, usedPaths)
-        })) {
-            // 与 WS 节点共用 usedPaths / usedEds：同一次生成内路径与 ed 都不撞车
-            outbounds.push(buildWebsocketOutbound(
-                _VL_,
-                plan.tag,
-                plan.host,
-                plan.port,
-                plan.path,
-                false,
-                pickEarlyData(usedEds)
-            ));
-            xpTags.push(plan.tag);
-            selectorTags.push(plan.tag);
-        }
-    }
+    // 另外 sing-box 端此前比 Xray / Clash 多抽了 ed（xhttp 节点各占一个 usedEds 槽位），
+    // 删除后本端的 usedEds 消耗顺序与另两端一致，WS / 链式节点的 ed 与路径也更接近。
+    // 开关 xpConfigs 在本订阅里因此**不产生任何节点**（Worker 侧 XHTTP 入站仍由它接管）。
 
     const config = await buildConfig(
         outbounds,
@@ -242,9 +204,7 @@ export async function getSbCustomConfig(isFragment: boolean): Promise<Response> 
             // 用户只看到「开关已启用却仍是内置分组」。故退回内置地址再试一次；两次都取不到才保持内置分组。
             const acl = await loadAclTemplateWithFallback(
                 aclUrl,
-                // XHTTP 节点同样交给模板分组：它们不在 proxyTags 里（不参与内置 urltest），
-                // 但必须出现在模板生成的节点分组中，否则 ACL 接管后这些节点在 UI 上不可选。
-                [...proxyTags, ...xpTags],
+                proxyTags,
                 buildAclSingbox,
                 result => result.outboundGroups.length === 0 && result.rules.length === 0
             );
@@ -298,7 +258,7 @@ export async function getSbCustomConfig(isFragment: boolean): Promise<Response> 
                 config.route.final = acl.final;
             }
         } catch (error: any) {
-            console.warn('[ACL Config] apply singbox template error:', error?.message || error);
+            logger.warn('[ACL Config] apply singbox template error:', error?.message || error);
         }
     }
 

@@ -1,4 +1,5 @@
 import { generateWsPath, getXPaddingIdentifier } from '@utils';
+import { logger } from '@logger';
 
 /**
  * XHTTP 传输模式。
@@ -22,6 +23,9 @@ export const XP_MODE = 'stream-one';
  *   并且不把 UUID 片段暴露在 URL 里 —— 参考实现用的是 `/${uuid.slice(0, 8)}`，
  *   那会把 8 个 UUID 字符写进可被旁观者收集的请求路径，本实现刻意不这么做，
  *   服务端白名单两种都放行，功能上无差别。
+ * - 返回值是**纯路径**，调用方按 `path?ed=<阈值>` 拼装：`?` 后的 query 是该传输的合法形态
+ *   （Xray / mihomo 都会把 path 拆成路径 + query），服务端只按路径段判白名单，故不影响连通性。
+ *   raw URI / Xray JSON / mihomo 三份输出都带 `?ed=`，sing-box 例外（见其 configs.ts 注释）。
  *
  * @param randomPath 面板「节点随机路径」开关（settings.randomPath）的当前值
  * @param usedPaths  同一次生成中的已占用路径集合，与 WS 节点共享；开启随机路径时才写入
@@ -140,7 +144,7 @@ function parseXmuxEnv(text: string): XpXmux | undefined {
         const key = eq < 0 ? '' : pair.slice(0, eq).trim();
         const value = eq < 0 ? null : parseXmuxValue(pair.slice(eq + 1));
         if (!key || !(key in result) || value === null) {
-            console.warn(`[xp] XP_XMUX 含非法项「${pair.trim()}」，已关闭连接复用`);
+            logger.warn(`[xp] XP_XMUX 含非法项「${pair.trim()}」，已关闭连接复用`);
             return undefined;
         }
         result[key] = value;

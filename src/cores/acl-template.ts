@@ -10,6 +10,7 @@
  * 消费方：cores/clash/configs.ts（buildAclClash）、cores/sing-box/configs.ts（buildAclSingbox）。
  * 改 sing-box 相关逻辑时**不要只在 `cores/sing-box/` 里 grep** —— 会漏掉本文件（例如曾经的远程规则集字段）。
  */
+import { logger } from "@logger";
 import type {
     Selector as ClashSelector,
     URLTest as ClashUrlTest,
@@ -282,7 +283,7 @@ export async function fetchAclTemplate(configUrl: string): Promise<ParsedTemplat
             { time: Date.now(), template: parsed }, ACL_TEMPLATE_CACHE_TTL_MS / 1000);
         return parsed;
     } catch (e: any) {
-        console.warn('[ACL Config] Fetch ini template error:', e?.message || e);
+        logger.warn('[ACL Config] Fetch ini template error:', e?.message || e);
         return null;
     }
 }
@@ -301,7 +302,7 @@ export async function loadAclTemplateWithFallback<T>(
 ): Promise<T | null> {
     let acl = await build(configUrl, proxyTags);
     if ((!acl || isEmpty(acl)) && configUrl !== DEFAULT_ACL_TEMPLATE_URL) {
-        console.warn('[ACL Config] 模板地址无有效内容，改用内置模板:', configUrl);
+        logger.warn('[ACL Config] 模板地址无有效内容，改用内置模板:', configUrl);
         acl = await build(DEFAULT_ACL_TEMPLATE_URL, proxyTags);
     }
     return acl;
@@ -608,7 +609,7 @@ export async function buildAclClash(
     const clashKnownGroups = new Set<string>([...groups.map(g => g.name), ...CLASH_BUILTIN_POLICIES]);
     const keepGroup = (group: string, ruleLabel: string): boolean => {
         if (clashKnownGroups.has(group)) return true;
-        console.warn(`[ACL 分组] 丢弃引用未生成分组的规则 ${ruleLabel}: ${group}`);
+        logger.warn(`[ACL 分组] 丢弃引用未生成分组的规则 ${ruleLabel}: ${group}`);
         return false;
     };
     // 1) 规则集引用：RULE-SET,<providerName>,<策略组>
@@ -628,7 +629,7 @@ export async function buildAclClash(
         // C11：先按 Clash 支持的规则类型白名单过滤，未知类型原样下发会让 mihomo 拒绝整份配置。
         // 口径与 keepGroup 一致：丢弃该行并 warn，不猜替代规则（FINAL 走 MATCH，单独放行）。
         if (!isFinal && !isSupportedClashRuleType(rule.ruleType)) {
-            console.warn(`[ACL 规则] 跳过 Clash 不支持的规则类型 ${rule.ruleType},${ruleVal}: ${rule.group}`);
+            logger.warn(`[ACL 规则] 跳过 Clash 不支持的规则类型 ${rule.ruleType},${ruleVal}: ${rule.group}`);
             continue;
         }
         if (!keepGroup(rule.group, isFinal ? 'MATCH' : `${rule.ruleType},${ruleVal}`)) continue;
@@ -751,7 +752,7 @@ export async function buildAclSingbox(
     const sbKnownGroups = new Set<string>([...groups.map(g => g.name), 'direct']);
     const keepGroup = (group: string, ruleLabel: string): boolean => {
         if (sbKnownGroups.has(group)) return true;
-        console.warn(`[ACL 分组] 丢弃引用未生成分组的规则 ${ruleLabel}: ${group}`);
+        logger.warn(`[ACL 分组] 丢弃引用未生成分组的规则 ${ruleLabel}: ${group}`);
         return false;
     };
 
@@ -771,7 +772,7 @@ export async function buildAclSingbox(
                 const text = await resp.text();
                 return { tag: rp.name, rules: convertClashRulesToSingbox(text), group: rp.group };
             } catch (e: any) {
-                console.warn(`[ACL 规则集] 获取转换失败 ${rp.name}: ${e.message || e}`);
+                logger.warn(`[ACL 规则集] 获取转换失败 ${rp.name}: ${e.message || e}`);
                 return { tag: rp.name, rules: [] as Array<Record<string, string[]>>, group: rp.group };
             }
         }));
@@ -833,7 +834,7 @@ export async function buildAclSingbox(
             // C14：未命中已知类型时绝不能把规则类型名（如 `URL-REGEX`）当成 rule_set tag 下发 ——
             // configs.ts 只并入 blockBypass/acl 的 ruleSets，该 tag 从不定义，sing-box 启动期校验直接失败。
             // 口径：跳过该条并 warn（与上方 keepGroup / convertClashRulesToSingbox 的未知类型处理一致）。
-            console.warn(`[ACL 规则] 跳过 sing-box 不支持的规则类型 ${rule.ruleType},${ruleVal}: ${rule.group}`);
+            logger.warn(`[ACL 规则] 跳过 sing-box 不支持的规则类型 ${rule.ruleType},${ruleVal}: ${rule.group}`);
             continue;
         }
         inlineRouteRules.push(ruleObj);

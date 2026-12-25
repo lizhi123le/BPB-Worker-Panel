@@ -24,6 +24,7 @@
             "@protocols/*": ["./src/protocols/*"],
             "@init": ["./src/common/init"],
             "@common": ["./src/common/common"],
+            "@logger": ["./src/common/logger"],
             "@unified": ["./src/protocols/websocket/unified"],
             "@warp": ["./src/protocols/warp"],
             "@kv": ["./src/kv"],

@@ -14,6 +14,7 @@ import {
     readCacheApiResponse,
     writeCacheApiResponse
 } from "@common";
+import { logger } from "./logger";
 // S-03：客户端 IP 的唯一取用点（含形态校验；本文件用它作令牌桶的每 IP 键）
 import { clientIp } from './client-ip';
 
@@ -190,14 +191,14 @@ function logBudgetOnce(env: any, cfg: BudgetConfig): void {
     if (rows.every(({ raw }) => isEmpty(raw))) return;
     const sig = rows.map(({ raw }) => String(raw ?? '')).join('|');
     if (!budgetGate.isNew(sig)) return;
-    console.log(`[伪装熔断] 生效阈值 req=${cfg.reqRate}/s cap=${cfg.reqCap} text=${cfg.textRate}B/s`
+    logger.info(`[伪装熔断] 生效阈值 req=${cfg.reqRate}/s cap=${cfg.reqCap} text=${cfg.textRate}B/s`
         + ` cap=${cfg.textCap}B perIP=${cfg.textPerIp}B rewriteMax=${cfg.rewriteMax}B`
         + ` imgCache=${cfg.imgCacheMax}张/${cfg.imgCacheBytes}B`);
     // 设错 env 必须可见：回退是静默的，但"回退了哪个"要能一眼看出来（限频同上一行）
     const bad = rows
         .filter(({ spec, raw }) => !isEmpty(raw) && Number(raw) !== cfg[spec.field])
         .map(({ spec }) => spec.key);
-    if (bad.length) console.warn(`[伪装熔断] 非法或过低、已回退默认值的 env：${bad.join(', ')}`);
+    if (bad.length) logger.warn(`[伪装熔断] 非法或过低、已回退默认值的 env：${bad.join(', ')}`);
 }
 
 function refillBucket(bucket: TokenBucket, rate: number, cap: number, now: number): number {
@@ -310,9 +311,9 @@ function logMaskDegrade(bucket: 'req' | 'text', cfg: BudgetConfig, cost = 0): vo
     if (now - (maskDegradeLogAt[bucket] || 0) < 1000) return;
     maskDegradeLogAt[bucket] = now;
     if (bucket === 'req') {
-        console.warn(`[伪装熔断] requests 桶耗尽（rate=${cfg.reqRate}/s cap=${cfg.reqCap}），降级内建页`);
+        logger.warn(`[伪装熔断] requests 桶耗尽（rate=${cfg.reqRate}/s cap=${cfg.reqCap}），降级内建页`);
     } else {
-        console.warn(`[伪装熔断] textBytes 桶耗尽（rate=${cfg.textRate}B/s cap=${cfg.textCap}B cost=${cost}B），降级内建页`);
+        logger.warn(`[伪装熔断] textBytes 桶耗尽（rate=${cfg.textRate}B/s cap=${cfg.textCap}B cost=${cost}B），降级内建页`);
     }
 }
 
@@ -1103,7 +1104,7 @@ async function fetchImageLoad(maskURL: URL, budget: BudgetConfig): Promise<Image
                 // 未知长度 / ≥2MB：不缓冲、不缓存，直接流式
                 return { kind: 'stream', resp, contentType };
             } catch (e) {
-                console.error('伪装图片代理失败:', (e as Error)?.message ?? String(e));
+                logger.error('伪装图片代理失败:', (e as Error)?.message ?? String(e));
                 cacheImageFail(url);
                 return { kind: 'failed' };
             }
@@ -1593,7 +1594,7 @@ function streamWithBudgetRewrite(
             if (processed + chunk.byteLength > budget.rewriteMax) {
                 rewritable = false;
                 collected = '';
-                console.warn(`伪装页超过 ${budget.rewriteMax}B 改写预算，余下部分原样流出`);
+                logger.warn(`伪装页超过 ${budget.rewriteMax}B 改写预算，余下部分原样流出`);
                 controller.enqueue(chunk);
                 return;
             }
@@ -1799,7 +1800,7 @@ export async function camouflageProxy(request: Request, env: any): Promise<Respo
                 // 还会漏掉流式分支预留下的准入额度）。这里尽力取消，
                 // 然后交回外层统一兜底（首页根路径重试 → nginx 页），与其它抓取失败同一出口。
                 try { await resp.body?.cancel(); } catch { /* text() 仍持锁 / 已消费：无可取消 */ }
-                console.warn('伪装页缓冲读取失败，交由外层兜底:', (e as Error)?.message ?? String(e));
+                logger.warn('伪装页缓冲读取失败，交由外层兜底:', (e as Error)?.message ?? String(e));
                 throw e;
             }
         }
@@ -1823,10 +1824,10 @@ export async function camouflageProxy(request: Request, env: any): Promise<Respo
             headers: withHsts(filterResponseHeaders(resp.headers, maskURL, reqURL), env)
         });
     } catch (error) {
-        console.error('伪装页反代失败:', (error as Error)?.message ?? String(error));
+        logger.error('伪装页反代失败:', (error as Error)?.message ?? String(error));
         // 非根路径失败时降级到首页根目录重试
         if (reqURL.pathname !== '/') {
-            console.warn('尝试降级到首页根路径:', maskURL.origin);
+            logger.warn('尝试降级到首页根路径:', maskURL.origin);
             const fallbackHeaders = buildMaskedHeaders(request.headers, maskURL);
             fallbackHeaders.set('User-Agent', randomUserAgent());
             fallbackHeaders.set('Accept-Language', randomAcceptLanguage());
@@ -1845,7 +1846,7 @@ export async function camouflageProxy(request: Request, env: any): Promise<Respo
                     });
                 }
             } catch (e2) {
-                console.error('首页根路径降级也失败:', (e2 as Error)?.message ?? String(e2));
+                logger.error('首页根路径降级也失败:', (e2 as Error)?.message ?? String(e2));
             }
         }
         return htmlPageResponse(request, await nginxPage(), env);

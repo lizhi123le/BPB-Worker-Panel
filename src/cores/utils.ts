@@ -1,4 +1,5 @@
 import { evictOldest, safeErrorMessage, crossRequestSingleFlight, createSignatureGate, envNumber, withTimeout, connectTCP, cacheApiTarget, readCacheApiJson, writeCacheApiJson } from "@common";
+import { logger, isLogLevelEnabled } from "@logger";
 import { PUBLIC_PATH_POOL } from "../common/ratelimit";
 
 // ── H6：跨部署硬编码常量的 env 覆盖入口 ──
@@ -641,7 +642,7 @@ export async function resolveUrlEntries(entries: string[]): Promise<string[]> {
                 try {
                     const res = await fetch(encodeUrlForFetch(url), { signal: AbortSignal.timeout(10_000) });
                     if (!res.ok) {
-                        console.warn(`[地址列表] ${url} 返回 ${res.status}，沿用上次解析结果（若有）`);
+                        logger.warn(`[地址列表] ${url} 返回 ${res.status}，沿用上次解析结果（若有）`);
                         return fallbackToStale();
                     }
                     const text = await fetchTextWithEncoding(res);
@@ -652,7 +653,7 @@ export async function resolveUrlEntries(entries: string[]): Promise<string[]> {
                     return resolvedLines;
                 } catch (error) {
                     // B-53：抓取失败必须留痕。节点静默消失是最难排查的一类故障。
-                    console.warn(`[地址列表] 解析 ${url} 失败，沿用上次解析结果（若有）：${safeErrorMessage(error)}`);
+                    logger.warn(`[地址列表] 解析 ${url} 失败，沿用上次解析结果（若有）：${safeErrorMessage(error)}`);
                     return fallbackToStale();
                 }
             },
@@ -753,7 +754,7 @@ function envMsClamped(tag: string, name: string, fallback: number, min: number, 
     if (zeroMeansOff && value === 0) return zeroValue;
     const clamped = Math.min(max, Math.max(min, value));
     if (clamped !== value && envMsGate.isNew(`${name}=${value}`)) {
-        console.warn(`[${tag}] ${name}=${value} 越界，按 ${clamped}ms 生效`);
+        logger.warn(`[${tag}] ${name}=${value} 越界，按 ${clamped}ms 生效`);
     }
     return clamped;
 }
@@ -1015,14 +1016,16 @@ export interface XpNodePlan {
     port: number;
     /** 节点名（`<基准名> XHTTP`，基准名优先复用同地址 VLESS 节点的备注） */
     tag: string;
-    /** 与 WS 节点共用 usedPaths 抽出的伪装路径 */
+    /** 与 WS 节点共用 usedPaths 抽出的伪装路径（纯路径，不含 query） */
     path: string;
+    /** 与 path 同一轮抽出的 early-data 阈值；Xray JSON / Clash 会把它拼到 path 末尾的 `?ed=` */
+    ed: number;
 }
 
 /**
- * R-08：XHTTP 节点枚举（三端第二趟遍历的唯一实现）。
+ * R-08：XHTTP 节点枚举（Xray / Clash 两端的唯一实现；sing-box 不生成 XHTTP，见其 configs.ts）。
  *
- * 三端（xray / sing-box / clash）此前各有一份近乎逐行相同的循环：跳过代理条目 → 按
+ * 两端此前各有一份近乎逐行相同的循环：跳过代理条目 → 按
  * `portsForHost` 展开端口 → 套用与 WS 节点相同的上游代理排除规则 → 复用/现取基准备注 →
  * 追加 ` XHTTP` 后缀 → 用 `buildXpNodePath` 抽路径。差异只在「最后怎么渲染」。
  *
@@ -1037,6 +1040,9 @@ export interface XpNodePlan {
  *                  以回调形式传入而非在 @utils 内实现：`buildXpNodePath` 住在 `@cores/xp`，
  *                  而 xp.ts 已 import @utils —— 反向依赖会形成循环。回调按**枚举顺序**逐条调用，
  *                  因此 usedPaths 的消耗顺序与逐端手写循环时完全一致。
+ * @param nextEd    early-data 生成器（各端传 `() => pickEarlyData(usedEds)`）。
+ *                  与 WS 节点共用 usedEds：同一次生成内任意两个节点的 ed 两两不同。
+ *                  收在这里而不是各端循环里，是为了让两端的消耗顺序与 raw URI 侧一致。
  */
 export function enumerateXpNodes(options: {
     items: ConfigItem[];
@@ -1047,10 +1053,11 @@ export function enumerateXpNodes(options: {
     upstreamPort?: number;
     isFragment: boolean;
     nextPath: () => string;
+    nextEd: () => number;
 }): XpNodePlan[] {
     const {
         items, entryPortMap, ports, vlRemarks,
-        upstreamServer, upstreamPort, isFragment, nextPath
+        upstreamServer, upstreamPort, isFragment, nextPath, nextEd
     } = options;
 
     const plans: XpNodePlan[] = [];
@@ -1074,7 +1081,9 @@ export function enumerateXpNodes(options: {
                 port,
                 tag: `${baseRemark} XHTTP`,
                 // 与 WS 节点共用 usedPaths：同一次生成内两种传输的路径互不相同
-                path: nextPath()
+                path: nextPath(),
+                // 与 WS 节点共用 usedEds：同一次生成内任意两个节点的 ed 两两不同
+                ed: nextEd()
             });
         }
     }
@@ -2520,7 +2529,7 @@ function proxyPoolCacheTtlMs(): number {
  *  注：同键并发等待由 crossRequestSingleFlight 收口，等待方最终要么读到 L1 写成 L1 hit、
  *  要么自己解析写成 DoH —— 没有单独的 inflight 行可打（Set 是纯事实标记，不回调）。 */
 function poolCacheLog(message: string): void {
-    if (globalThis.settings?.logLevel === 'debug') console.log(`[proxy-pool] ${message}`);
+    if (isLogLevelEnabled('debug')) logger.debug(`[proxy-pool] ${message}`);
 }
 /** 缓存体的池形状：**排序后、未洗牌**的 [host, port]。洗牌只由 (targetDomain, uuid) 决定，
  * 因此一份条目可以服务任意目标；二级缓存里存的也是它。 */
@@ -2785,7 +2794,7 @@ async function resolveProxyPoolUncached(
                     }
                 }
             } catch (error) {
-                console.error('Failed to resolve .william domain:', error);
+                logger.error('Failed to resolve .william domain:', error);
             }
         } else {
             let [host, port] = parseHostPortEntry(entry);
@@ -3161,7 +3170,7 @@ async function lookupOriginAsns(query: string, budget?: { left: number }): Promi
             .filter(Boolean);
         if (asns.length) return asns;
     }
-    console.warn(`[CF-ASN] ${query} 查不到 ASN（${reasons.join(' | ') || '无应答'}，超时=${timeoutMs}ms）`);
+    logger.warn(`[CF-ASN] ${query} 查不到 ASN（${reasons.join(' | ') || '无应答'}，超时=${timeoutMs}ms）`);
     return [];
 }
 

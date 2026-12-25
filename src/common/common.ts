@@ -1,3 +1,5 @@
+import { logger } from './logger';
+
 export enum HttpStatus {
     OK = 200,
     BAD_REQUEST = 400,
@@ -97,7 +99,7 @@ export function connectTCP(
     if (typeof connector !== 'function') {
         if (!warnedMissingConnector) {
             warnedMissingConnector = true;
-            console.warn('[connect] 没有可用的 TCP 建连器：request.fetcher.connect 与 globalThis.connect 都不可用');
+            logger.warn('[connect] 没有可用的 TCP 建连器：request.fetcher.connect 与 globalThis.connect 都不可用');
         }
         throw new Error('no TCP connector available (request.fetcher.connect / globalThis.connect)');
     }
@@ -535,4 +537,3 @@ const ACCEPT_LANGUAGE_POOL = [
 export function randomAcceptLanguage(): string {
     return ACCEPT_LANGUAGE_POOL[Math.floor(Math.random() * ACCEPT_LANGUAGE_POOL.length)];
 }
-

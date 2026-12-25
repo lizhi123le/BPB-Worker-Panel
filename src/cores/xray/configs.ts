@@ -1,4 +1,5 @@
 import { getDataset } from '@kv';
+import { normalizeLogLevel } from '@logger';
 import { buildDNS } from './dns';
 import { buildRoutingRules } from './routing';
 import type { Balancer, Config, Observatory, Outbound } from '#types/xray';
@@ -101,7 +102,7 @@ async function buildConfig(
             min: "26.2.6"
         },
         log: {
-            loglevel: logLevel,
+            loglevel: normalizeLogLevel(logLevel),
         },
         dns: await buildDNS(outboundAddrs, isWorkerLess, isWarp, domainToStaticIPs, customDns, customDnsHosts),
         inbounds: [
@@ -394,9 +395,12 @@ export async function getXrCustomConfigs(isFragment: boolean): Promise<Response>
         for (const plan of enumerateXpNodes({
             items, entryPortMap, ports: totalPorts, vlRemarks,
             upstreamServer, upstreamPort, isFragment,
-            nextPath: () => buildXpNodePath(randomPath, usedPaths)
+            nextPath: () => buildXpNodePath(randomPath, usedPaths),
+            // 与 WS 共用 usedEds：同一次生成内 ed 两两不同
+            nextEd: () => pickEarlyData(usedEds)
         })) {
-            const outbound = buildXpOutbound("proxy", plan.host, plan.port, plan.path);
+            // 路径末尾带 `?ed=`，与 raw URI 的 XHTTP 节点同形（路径 + query 是该传输的合法形态）
+            const outbound = buildXpOutbound("proxy", plan.host, plan.port, `${plan.path}?ed=${plan.ed}`);
             configs.push(await buildConfig(plan.tag, [outbound], false, false, false, false, false, [plan.host]));
         }
     }

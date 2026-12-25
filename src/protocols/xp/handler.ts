@@ -1,4 +1,5 @@
 import { createSignatureGate, envNumber, safeErrorMessage, createSessionWatchdog, WATCHDOG_INTERVAL_MS, type SessionWatchdog } from '@common';
+import { logger, writeBackendLog, type ScopedLogFn } from '@logger';
 import {
     envConnectionLimit,
     handleTCPOutBound,
@@ -135,7 +136,7 @@ function downlinkBackpressureWindowBytes(): number {
     if (kb <= 0) return 0;                      // 显式 0：关闭
     const clamped = Math.min(XP_BACKPRESSURE_WINDOW_KB_MAX, Math.max(XP_BACKPRESSURE_WINDOW_KB_MIN, kb));
     if (clamped !== kb && backpressureGate.isNew(String(kb))) {
-        console.warn(`[xp] XP_DOWNLINK_BACKPRESSURE=${kb}KiB 超出 ${XP_BACKPRESSURE_WINDOW_KB_MIN}~${XP_BACKPRESSURE_WINDOW_KB_MAX}KiB 安全范围，按 ${clamped}KiB 处理`);
+        logger.warn(`[xp] XP_DOWNLINK_BACKPRESSURE=${kb}KiB 超出 ${XP_BACKPRESSURE_WINDOW_KB_MIN}~${XP_BACKPRESSURE_WINDOW_KB_MAX}KiB 安全范围，按 ${clamped}KiB 处理`);
     }
     return clamped * 1024;
 }
@@ -265,7 +266,7 @@ function xpLimits(): {
 export async function handleXp(request: Request, _env: Env): Promise<Response> {
     const limits = xpLimits();
     if (activeXpConnections >= limits.maxConnections) {
-        console.log(`[xp] 已达并发上限 ${limits.maxConnections} 条，拒绝新连接`);
+        logger.warn(`[xp] 已达并发上限 ${limits.maxConnections} 条，拒绝新连接`);
         return new Response('Too many connections', { status: 429 });
     }
 
@@ -278,9 +279,12 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
         activeXpConnections = Math.max(0, activeXpConnections - 1);
     };
 
-    const log = (info: string, event?: string) => {
-        console.log(`[xp] ${info}`, event || '');
+    const log: ScopedLogFn = (info, event, level = 'info') => {
+        writeBackendLog(level, `[xp] ${info}`, event || '');
     };
+    const logDebug = (info: string, event?: string) => log(info, event, 'debug');
+    const logWarn = (info: string, event?: string) => log(info, event, 'warning');
+    const logError = (info: string, event?: string) => log(info, event, 'error');
 
     let terminated = false;
     let watchdog: SessionWatchdog | null = null;
@@ -346,7 +350,7 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
             const timer = setTimeout(() => {
                 if (drainStallLogged) return;
                 drainStallLogged = true;
-                log(`downlink backpressure: no pull for ${XP_DRAIN_STALL_LOG_MS}ms (client buffering or no pull signal), still waiting`);
+                logWarn(`downlink backpressure: no pull for ${XP_DRAIN_STALL_LOG_MS}ms (client buffering or no pull signal), still waiting`);
             }, XP_DRAIN_STALL_LOG_MS);
             // 测试桩（Node）里要能正常退出：一个挂住的等待不该把进程拖住；workerd 里是 no-op
             (timer as unknown as { unref?: () => void })?.unref?.();
@@ -363,7 +367,9 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
             watchdog = null;
         }
         if (uplinkReader) {
-            // 客户端断开/超时后让挂在 read() 上的上行泵立即退出（cancel 会让 read 返回 done）
+            // 客户端断开/超时后让挂在 read() 上的上行泵立即退出。
+            // 不同运行时对「取消挂起的 read()」表现不同：可能返回 done，也可能以取消错误结束。
+            // 后者是本侧收口/客户端断开的回声，上行泵按 teardown 只记 debug，不当成服务端错误。
             try { void uplinkReader.cancel().catch(() => { /* 流可能已关闭 */ }); } catch { /* ignore */ }
         }
         if (uplinkWriter) {
@@ -407,7 +413,7 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
             if (limits.maxQueuedBytes > 0 && desired !== null && desired < -limits.maxQueuedBytes) {
                 if (!overflowSince) overflowSince = Date.now();
                 if (Date.now() - overflowSince >= limits.graceMs) {
-                    log(`downlink backlog exceeded ${limits.maxQueuedBytes} bytes for ${limits.graceMs}ms, closing`);
+                    logWarn(`downlink backlog exceeded ${limits.maxQueuedBytes} bytes for ${limits.graceMs}ms, closing`);
                     terminate();
                     return;
                 }
@@ -483,7 +489,7 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
 
     // 首包阶段单独设一次性超时：连接建立后客户端迟迟不发 VLESS 头时，配额不能被空占
     const headerTimer = setTimeout(() => {
-        log(`no VLESS header within ${XP_HEADER_TIMEOUT_MS}ms, aborting`);
+        logWarn(`no VLESS header within ${XP_HEADER_TIMEOUT_MS}ms, aborting`);
         try { void reader.cancel().catch(() => { /* ignore */ }); } catch { /* ignore */ }
     }, XP_HEADER_TIMEOUT_MS);
 
@@ -511,7 +517,7 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
 
             headerBytes = concatBytes(headerBytes, new Uint8Array(chunk));
             if (headerBytes.byteLength > XP_HEADER_LIMIT) {
-                log(`VLESS header exceeds ${XP_HEADER_LIMIT} bytes`);
+                logWarn(`VLESS header exceeds ${XP_HEADER_LIMIT} bytes`);
                 clearTimeout(headerTimer);
                 terminate();
                 return badRequest();
@@ -528,7 +534,7 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
             const candidate = parseVlHeader(headerBytes.buffer as ArrayBuffer, userID);
             if (candidate.hasError) {
                 // 拒绝原因只进服务端日志：回给未认证调用方会重新引入 UUID / 口令 oracle
-                log(`invalid VLESS header: ${String(candidate.message)}`);
+                logWarn(`invalid VLESS header: ${String(candidate.message)}`);
                 clearTimeout(headerTimer);
                 terminate();
                 return badRequest();
@@ -537,14 +543,14 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
         }
     } catch (error) {
         clearTimeout(headerTimer);
-        log(`reading VLESS header failed: ${safeErrorMessage(error)}`);
+        logError(`reading VLESS header failed: ${safeErrorMessage(error)}`);
         terminate();
         return badRequest();
     }
     clearTimeout(headerTimer);
 
     if (!vlHeader) {
-        log('request body ended before VLESS header completed');
+        logWarn('request body ended before VLESS header completed');
         terminate();
         return badRequest();
     }
@@ -558,7 +564,7 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
     // ===== cmd=2：UDP 只支持 DNS（port 53）=====
     if (isUDP) {
         if (portRemote !== 53) {
-            log(`UDP is only supported for DNS (53), got ${portRemote}`);
+            logWarn(`UDP is only supported for DNS (53), got ${portRemote}`);
             terminate();
             return badRequest();
         }
@@ -578,7 +584,7 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
             startWatchdog();
             return new Response(readable, { headers: XP_RESPONSE_HEADERS });
         } catch (error) {
-            log(`UDP DNS setup failed: ${safeErrorMessage(error)}`);
+            logError(`UDP DNS setup failed: ${safeErrorMessage(error)}`);
             terminate();
             return new Response('Internal Server Error', { status: 500 });
         }
@@ -613,7 +619,7 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
         );
     } catch (error) {
         // 走到这里说明出站实现自己抛了（建连/回退阶梯异常），按网关失败收口
-        log(`TCP dial failed: ${safeErrorMessage(error)}`);
+        logError(`TCP dial failed: ${safeErrorMessage(error)}`);
         terminate();
         return new Response('Bad Gateway', { status: 502 });
     }
@@ -647,6 +653,28 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
         });
     }
 
+    /** 读取客户端上行 chunk。读流被取消/读取失败只说明客户端不再上传（或本侧已收口），
+     *  不属于服务端错误：最多记一条 debug，并返回 null 让泵按「连接已结束」退出。 */
+    async function readUplink(
+        label: string,
+        source: ReadableStreamDefaultReader<Uint8Array>
+    ): Promise<ReadableStreamReadResult<Uint8Array> | null> {
+        try {
+            return await source.read();
+        } catch (error) {
+            if (terminated) logDebug(`${label} read stopped during teardown: ${safeErrorMessage(error)}`);
+            else logDebug(`${label} closed by client: ${safeErrorMessage(error)}`);
+            return null;
+        }
+    }
+
+    /** 上行泵写远端失败的统一日志口径（TCP/UDP 共用）：收口期间的回声只记 debug，
+     *  仍在传输时的真实写失败才保留 error。原始错误文案不变，便于已有检索/告警匹配。 */
+    function logUplinkPipeError(label: string, error: unknown): void {
+        if (terminated) logDebug(`${label} pipe stopped during teardown: ${safeErrorMessage(error)}`);
+        else logError(`${label} pipe error: ${safeErrorMessage(error)}`);
+    }
+
     /** 上行泵（TCP）：把 request body 的后续 chunk 写进当前出站 socket。
      *  不能在 await handleTCPOutBound 之前启动：它会在拨号期写掉 rawClientData，
      *  早启动会让同一批字节写两遍。 */
@@ -656,7 +684,9 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
     ): Promise<void> {
         try {
             for (;;) {
-                const { done, value } = await source.read();
+                const result = await readUplink('uplink', source);
+                if (!result) return;
+                const { done, value } = result;
                 if (done) break;
                 if (!value?.byteLength) continue;
                 touch();
@@ -673,7 +703,8 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
                 await uplinkWriter.write(new Uint8Array(toExactArrayBuffer(value)));
             }
         } catch (error) {
-            log(`uplink pipe error: ${safeErrorMessage(error)}`);
+            // 走到这里的只剩写远端 socket / 取 writer 的失败（读客户端已由 readUplink 单独归类）。
+            logUplinkPipeError('uplink', error);
         } finally {
             // request body 结束 = 客户端不再发数据；与参考实现一致，任一方向结束就收口整条连接
             terminate();
@@ -695,7 +726,9 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
         let pending = initial;
         try {
             for (;;) {
-                const { done, value } = await source.read();
+                const result = await readUplink('UDP uplink', source);
+                if (!result) return;   // 客户端取消：直接收口，不把残帧当成正常结束的 dropped 告警
+                const { done, value } = result;
                 if (done) break;
                 if (!value?.byteLength) continue;
                 touch();
@@ -707,10 +740,11 @@ export async function handleXp(request: Request, _env: Env): Promise<Response> {
             }
             if (pending.byteLength) {
                 // 客户端结束时留下残帧：只可能是被截断的查询，丢弃并留一条可检索的日志
-                log(`UDP uplink: ${pending.byteLength}B trailing bytes dropped`);
+                logWarn(`UDP uplink: ${pending.byteLength}B trailing bytes dropped`);
             }
         } catch (error) {
-            log(`UDP uplink pipe error: ${safeErrorMessage(error)}`);
+            // 这里只剩重组后的远端写入（dnsUpstream.write）等失败（读客户端已由 readUplink 单独归类）。
+            logUplinkPipeError('UDP uplink', error);
         } finally {
             terminate();
         }

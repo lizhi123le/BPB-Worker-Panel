@@ -43,6 +43,9 @@
  */
 import { existsSync } from 'fs';
 import { pathToFileURL } from 'url';
+// 本用例通过日志文案核对拨号路径；显式给 debug 等级，日志过滤由 tools/log-level.test.mjs 覆盖。
+globalThis.__VERSION__ ??= 'test';
+const { DEFAULT_SETTINGS } = await import('../src/common/defaults.ts');
 
 const BUNDLE = '.build/worker.reference.js';
 const UUID = '11111111-2222-4333-8444-555555555555';
@@ -108,7 +111,17 @@ function vlessDomainPacket(domain, port = 443, payload = []) {
 const PACKET_PAYLOAD = Array.from({ length: 16 }, (_, i) => 0xa0 + i);
 
 function makeKv(seed = {}) {
-    const store = new Map(Object.entries(seed));
+    const seeded = { ...DEFAULT_SETTINGS, logLevel: 'debug' };
+    if (seed.proxySettings) {
+        const raw = typeof seed.proxySettings === 'string' ? JSON.parse(seed.proxySettings) : seed.proxySettings;
+        Object.assign(seeded, raw);
+        seeded.logLevel = 'debug';
+    }
+    const store = new Map(Object.entries({
+        ...seed,
+        proxySettings: JSON.stringify(seeded),
+        proxySettings_ver: seed.proxySettings_ver ?? 'test-log-level-debug'
+    }));
     return {
         // KV 的 get 必须支持 { type: 'json' }：proxySettings 以 JSON 字符串存放，
         // 读的时候要解成对象（少了这一步，阶段 D 的 KV 配置会被当成字符串，Object.assign 展开成字符下标）

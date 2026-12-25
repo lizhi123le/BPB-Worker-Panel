@@ -111,6 +111,8 @@ await handler.fetch(
     ctx
 );
 const baseSettings = JSON.parse(seedKv.store.get('proxySettings'));
+// 本用例断言协议行为与日志文案；日志等级过滤由 tools/log-level.test.mjs 专项覆盖。
+baseSettings.logLevel = 'debug';
 check('出厂默认 xpConfigs=false（入站开关的默认态）', baseSettings.xpConfigs === false, `xpConfigs=${baseSettings.xpConfigs}`);
 
 function makeEnv(settings) {

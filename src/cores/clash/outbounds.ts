@@ -122,7 +122,9 @@ export function buildWebsocketOutbound(
  * XHTTP（HTTP POST / stream-one）出站，仅供 VLESS。
  *
  * 与 buildWebsocketOutbound 的差异：
- * - 没有 early-data：`ed` 是 WebSocket 协议头的语义，XHTTP 下无意义，故不抽 usedEds；
+ * - 没有早期数据字段：`ed` 是 WebSocket 协议头的语义，XHTTP 下不生效；路径末尾的
+ *   `?ed=<阈值>` 只是与 WS / raw URI 同形的路径约定（mihomo 的 xhttp 客户端会把 path 拆成
+ *   路径 + query，不影响连通性）；
  * - transport 用 `network: xhttp` + `xhttp-opts`（mihomo 自 v1.19.22 起支持）：
  *   更老版本的 mihomo 不认识该 network，会整份配置解析失败 —— 面板无法探测内核版本，
  *   因此本节点只在用户显式打开 `xpConfigs` 时才会出现；

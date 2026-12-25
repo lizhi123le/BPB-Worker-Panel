@@ -11,6 +11,7 @@ import { configJsonResponse } from '@common';
 import { sniffer, tun } from './inbounds';
 import { buildAclClash, ACL_BUILTIN_GROUP_TAGS, loadAclTemplateWithFallback } from '../acl-template';
 import { DEFAULT_ACL_TEMPLATE_URL } from '../../common/defaults';
+import { logger, normalizeLogLevel } from '@logger';
 
 async function buildConfig(
     outbounds: Outbound[],
@@ -22,6 +23,7 @@ async function buildConfig(
     isPro: boolean
 ): Promise<Config> {
     const { logLevel, allowLANConnection, enableIPv6 } = globalThis.settings;
+    const clashLogLevel = normalizeLogLevel(logLevel);
     const tcpSettings = isWarp ? {} : {
         "disable-keep-alive": false,
         "keep-alive-idle": 10,
@@ -37,7 +39,7 @@ async function buildConfig(
         "ipv6": enableIPv6,
         "allow-lan": allowLANConnection,
         "unified-delay": false,
-        "log-level": logLevel.replace("none", "silent"),
+        "log-level": clashLogLevel === "none" ? "silent" : clashLogLevel,
         "mode": "rule",
         ...tcpSettings,
         "geo-auto-update": true,
@@ -178,9 +180,12 @@ export async function getClNormalConfig(): Promise<Response> {
         for (const plan of enumerateXpNodes({
             items, entryPortMap, ports, vlRemarks,
             upstreamServer, upstreamPort, isFragment: false,
-            nextPath: () => buildXpNodePath(randomPath, usedPaths)
+            nextPath: () => buildXpNodePath(randomPath, usedPaths),
+            // 与 WS 共用 usedEds：同一次生成内 ed 两两不同
+            nextEd: () => pickEarlyData(usedEds)
         })) {
-            outbounds.push(buildXpOutbound(plan.tag, plan.host, plan.port, plan.path));
+            // 路径末尾带 `?ed=`，与 raw URI 的 XHTTP 节点同形；mihomo 的 xhttp 客户端会把它拆成 query
+            outbounds.push(buildXpOutbound(plan.tag, plan.host, plan.port, `${plan.path}?ed=${plan.ed}`));
             xpTags.push(plan.tag);
             selectorTags.push(plan.tag);
         }
@@ -255,7 +260,7 @@ export async function getClNormalConfig(): Promise<Response> {
                 };
             }
         } catch (error: any) {
-            console.warn('[ACL Config] apply clash template error:', error?.message || error);
+            logger.warn('[ACL Config] apply clash template error:', error?.message || error);
         }
     }
 

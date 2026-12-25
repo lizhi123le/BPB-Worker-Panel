@@ -5,6 +5,7 @@ import {
     resolveUrlEntries,
     selectProxyIPsByRegion
 } from '@utils';
+import { logger } from './logger';
 
 /**
  * 归一化官方直连 IP 条目：裸 IP（无端口）或未带 @CF 标签的条目，
@@ -135,7 +136,7 @@ export async function prepareWsRuntimeConfig(request: Request, env: Env): Promis
     // 避免拨号池为空导致后续选 IP / 拨号直接失败（旧行为是把畸形项当合法 IP 用）。
     const normalizedOfficial = officialIPsRaw.map(normalizeOfficialIP).filter(Boolean);
     if (normalizedOfficial.length === 0) {
-        console.warn('[officialIPs] 自定义官方直连条目全部非法，回退内置官方直连池');
+        logger.warn('[officialIPs] 自定义官方直连条目全部非法，回退内置官方直连池');
     }
     const officialPool = normalizedOfficial.length > 0
         ? normalizedOfficial

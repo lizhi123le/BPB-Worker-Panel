@@ -1,5 +1,6 @@
 import { resolveDNS, resolveProxyIPPool, poolNeedsDns, filterReachableEntries, parseHostPort, stripRegionTag, DEFAULT_PROXY_IPS, resolveTargetDNS, classifyCloudflareTarget, ipv6ToBytes, isBareIPv4 } from '@utils';
 import { evictOldest, safeErrorMessage, randomUserAgent, base64EncodeUtf8, createSessionWatchdog, createSignatureGate, envNumber, connectTCP, WATCHDOG_INTERVAL_MS, type SessionWatchdog } from '@common';
+import { logger, isLogLevelEnabled, type ScopedLogFn } from '@logger';
 
 // 建连器解析统一在 @common#connectTCP：优先 request.fetcher.connect，回退运行时全局 connect，
 // 两者都没有会 warn 一次再抛错（新版 Workers 运行时不一定挂全局 connect —— 详见该函数注释）。
@@ -11,8 +12,8 @@ const WS_READY_STATE_CLOSING = 2;
 /** debug 级诊断日志（与 unified.ts 的 logDebug 同口径）：Log Level ≠ debug 时不落 Workers Logs。
  *  用于「排障时要、日常不出现在日志里」的过程行 —— 尤其是那些**每连接一次**的弱信号行。
  *  文本用惰性工厂：非 debug 时连字符串拼接与判据计算都不做（这些调用点就在拨号热路径上）。 */
-function logDebug(log: Function, build: () => string): void {
-    if (globalThis.settings?.logLevel === 'debug') log(build());
+function logDebug(build: () => string): void {
+    if (isLogLevelEnabled('debug')) logger.debug(build());
 }
 
 const DIRECT_DIAL_TIMEOUT = 5000; // 直连竞速与兜底直连连接超时（对齐 cfnew 连接超时值 = 5000）
@@ -160,7 +161,7 @@ async function connectWithRaceDial(
     targetAddress: string,
     targetPort: number,
     rawClientData: ArrayBuffer | undefined,
-    log: Function,
+    log: ScopedLogFn,
     fetcher?: any,
     poolOverride?: string[],
     onSocket?: (socket: Socket) => void
@@ -192,7 +193,7 @@ async function connectWithRaceDial(
     const { host: proxyHost } = parseHostPort(firstClean, true);
     const proxyAddr = proxyHost || targetAddress;
 
-    log(`selected proxy IP: ${poolInput[0]} for ${targetAddress}:${targetPort}`);
+    log(`selected proxy IP: ${poolInput[0]} for ${targetAddress}:${targetPort}`, '', 'debug');
 
     // 3. 解析 IP 池（对齐 edgetunnel 解析地址端口 9895-10016）：
     //    逐项分流——IP 字面量直接入池（不 DoH），域名走 DoH 双源解析；
@@ -203,7 +204,7 @@ async function connectWithRaceDial(
     // 于是「L1/L2 缓存命中」与「纯 IP 池（官方直连池根本不发 DoH）」都会被读成解析很频繁。
     // 真正能判断有没有发生解析的是 utils 的 `[proxy-pool] L1/L2/DoH` 分层日志；
     // 这里只补一个「域名池 / 纯 IP 池」的定性，省得再去猜（条数不清单，避免把池内容写进日志）。
-    logDebug(log, () => `proxy pool entry: ${poolInput.length} entries, ${poolNeedsDns(poolInput.join(',')) ? 'domain pool (DoH-capable)' : 'ip-only (no DoH)'}`);
+    logDebug(() => `proxy pool entry: ${poolInput.length} entries, ${poolNeedsDns(poolInput.join(',')) ? 'domain pool (DoH-capable)' : 'ip-only (no DoH)'}`);
     const pool = await resolveProxyIPPool(poolInput.join(','), targetAddress, '');
     const poolEntries: [string, number][] = pool.map(([host, port]) => [host, port || targetPort]);
 
@@ -225,7 +226,7 @@ async function connectWithRaceDial(
     const probeTiers = selectProbeEntriesPreferIPv4(drawSource, raceProbeCount());
     const totalProbeCount = probeTiers.reduce((sum, tier) => sum + tier.length, 0);
 
-    log(`got ${poolEntries.length} IPs for proxy ${proxyAddr}, drawing ${totalProbeCount} (${poolEntries.length - drawSource.length} in backoff), probing reachability...`);
+    log(`got ${poolEntries.length} IPs for proxy ${proxyAddr}, drawing ${totalProbeCount} (${poolEntries.length - drawSource.length} in backoff), probing reachability...`, '', 'debug');
 
     for (const probeEntries of probeTiers) {
 
@@ -271,7 +272,7 @@ async function connectWithRaceDial(
             if (!blacklistBypass && !allProbeFailed) {
                 for (const [host, port] of probeFailed) blacklistRecord(blacklistKey(host, port));
             }
-            log(`reachable proxy IPs: ${entries.map(([h, p]) => `${h}:${p}`).join(', ')}`);
+            log(`reachable proxy IPs: ${entries.map(([h, p]) => `${h}:${p}`).join(', ')}`, '', 'debug');
         }).catch(() => { /* 探测本身不抛；兜一层，别让未处理的 rejection 逃出去 */ });
 
         // 接管窗口：接管到连接（已建立）/ 探测收口。接管一定早于收口发生（在探测 worker 内），
@@ -313,7 +314,7 @@ async function connectWithRaceDial(
 
             if (batchEntries.length === 0) continue;
 
-            log(`race dialing batch ${batch + 1}: ${batchEntries.map(([h, p]) => `${h}:${p}`).join(', ')}`);
+            log(`race dialing batch ${batch + 1}: ${batchEntries.map(([h, p]) => `${h}:${p}`).join(', ')}`, '', 'debug');
 
             // 并发拨号，取**最快**成功的（黑名单预检跳过已知不通的 IP:port，对齐 edgetunnel 5782-5786）
             // B-11：batchWinnerClaimed 是本批的「先到先得」闸门 —— 只有第一条成功连上的候选会认领，
@@ -408,7 +409,7 @@ async function connectWithDirectRaceDial(
     targetAddress: string,
     targetPort: number,
     rawClientData: ArrayBuffer | undefined,
-    log: Function,
+    log: ScopedLogFn,
     fetcher?: any,
     onSocket?: (socket: Socket) => void
 ): Promise<{ socket: Socket; usedIp: string }> {
@@ -419,7 +420,7 @@ async function connectWithDirectRaceDial(
     if (isIPLiteral(targetAddress)) {
         pool = [targetAddress];
     } else {
-        log(`resolving ${targetAddress} via DoH for direct dial...`);
+        log(`resolving ${targetAddress} via DoH for direct dial...`, '', 'debug');
         // 与出站模式的目标分类共用同一份解析缓存（A + AAAA），同一域名不再重复 DoH。
         // ★ IPv6 修复一（对齐 cfnew「解析域名获取IP池」L167-220 / L184 `[${data}]`）：原实现只取
         //   ipv4 而**丢掉 AAAA**，于是「只发布 AAAA 记录」的目标解析出的池恒为空，本函数在
@@ -473,7 +474,7 @@ async function connectWithDirectRaceDial(
         throw new Error(`DNS resolution failed for direct target ${targetAddress}`);
     }
 
-    log(`direct dial IP pool: ${pool.join(', ')}`);
+    log(`direct dial IP pool: ${pool.join(', ')}`, '', 'debug');
 
     let attemptedBatches = 0;
 
@@ -492,7 +493,7 @@ async function connectWithDirectRaceDial(
         if (batchCandidates.length === 0) continue;
         attemptedBatches++;
 
-        log(`direct race dialing batch ${attemptedBatches}: ${batchCandidates.map(c => c.key).join(', ')}`);
+        log(`direct race dialing batch ${attemptedBatches}: ${batchCandidates.map(c => c.key).join(', ')}`, '', 'debug');
 
         // 批内 IPv4 优先：混合批次先拨 IPv4（及未解析域名），该组全部失败后再拨 IPv6；
         // 纯同族批次保持原来的并发竞速（取最快成功者）。
@@ -658,7 +659,7 @@ async function writeFirstPacket(socket: Socket, rawClientData: ArrayBuffer | und
 async function commitWinner(
     winner: { socket: Socket; ip: string; port: number },
     rawClientData: ArrayBuffer | undefined,
-    log: Function,
+    log: ScopedLogFn,
     proxyAddr: string,
     label: string,
     cursorIndex?: number
@@ -670,7 +671,7 @@ async function commitWinner(
         log(`${label}: ${winner.ip}:${winner.port} (proxy: ${proxyAddr})`);
         return true;
     } catch (writeError) {
-        log(`first packet write failed for ${winner.ip}:${winner.port}: ${safeErrorMessage(writeError)}`);
+        log(`first packet write failed for ${winner.ip}:${winner.port}: ${safeErrorMessage(writeError)}`, '', 'warning');
         blacklistRecord(blacklistKey(winner.ip, winner.port));
         return false;
     }
@@ -712,11 +713,11 @@ async function connectWithPrefixFallback(
     targetAddress: string,
     targetPort: number,
     rawClientData: ArrayBuffer | undefined,
-    log: Function,
+    log: ScopedLogFn,
     fetcher?: any,
     onSocket?: (socket: Socket) => void
 ): Promise<{ socket: Socket; usedIp: string }> {
-    log(`using NAT64 prefix mode for ${targetAddress}:${targetPort}`);
+    log(`using NAT64 prefix mode for ${targetAddress}:${targetPort}`, '', 'debug');
     
     const { panelIPs, envPrefixes, defaultPrefixes } = globalThis.wsConfig;
     const settingsPrefixes = globalThis.settings?.prefixes?.length ? globalThis.settings.prefixes : [];
@@ -770,7 +771,7 @@ async function connectWithPrefixFallback(
     const hex = parts.map(part => parseInt(part, 10).toString(16).padStart(2, '0'));
     const nat64IP = `[${match[1]}${hex[0]}${hex[1]}:${hex[2]}${hex[3]}]`;
     
-    log(`trying NAT64 prefix IP ${nat64IP}:${targetPort}`);
+    log(`trying NAT64 prefix IP ${nat64IP}:${targetPort}`, '', 'debug');
     
         const tcpSocket = await dialAndWrite(nat64IP, targetPort, rawClientData, fetcher, { onSocket });
     
@@ -1164,7 +1165,7 @@ export async function handleTCPOutBound(
     rawClientData: ArrayBuffer | undefined,
     webSocket: WebSocket,
     VLResponseHeader: Uint8Array<ArrayBuffer> | null,
-    log: Function,
+    log: ScopedLogFn,
     fetcher?: any
 ) {
     // 保存原始目标地址，兜底直连时使用
@@ -1228,7 +1229,7 @@ export async function handleTCPOutBound(
         try {
             // 1. 仅走代理（proxyOnly）：任何失败都不回退直连，直接断（防 IP 泄漏，对齐 cfnew 处理重试连接 L4816-4819）
             if (proxyOnly) {
-                log(`retry: proxy-only mode, closing without fallback for ${originalAddress}:${originalPort}`);
+                log(`retry: proxy-only mode, closing without fallback for ${originalAddress}:${originalPort}`, '', 'warning');
                 safeCloseWebSocket(webSocket);
                 return;
             }
@@ -1238,11 +1239,11 @@ export async function handleTCPOutBound(
             if (hasUpstreamProxy && !triedHops.has('upstream')) {
                 triedHops.add('upstream');
                 try {
-                    log(`retry: attempting upstream proxy for ${originalAddress}:${originalPort}`);
+                    log(`retry: attempting upstream proxy for ${originalAddress}:${originalPort}`, '', 'debug');
                     const upstreamSocket = await connectThroughUpstreamProxy(originalAddress, originalPort, rawClientData, fetcher);
                     if (upstreamSocket) {
                         upstreamSocket.closed
-                            .catch(error => console.log('retry upstream-proxy TCP socket closed error', error))
+                            .catch(error => logger.warn('retry upstream-proxy TCP socket closed error', error))
                             .finally(() => safeCloseWebSocket(webSocket));
 
                         log(`retry upstream-proxy connected to ${originalAddress}:${originalPort}`);
@@ -1250,9 +1251,9 @@ export async function handleTCPOutBound(
                         remoteSocketToWS(upstreamSocket, webSocket, VLResponseHeader, null, log);
                         return;
                     }
-                    log('retry: upstream proxy unavailable (empty or invalid config)');
+                    log('retry: upstream proxy unavailable (empty or invalid config)', '', 'warning');
                 } catch (upstreamErr) {
-                    log(`retry upstream proxy failed: ${safeErrorMessage(upstreamErr)}`);
+                    log(`retry upstream proxy failed: ${safeErrorMessage(upstreamErr)}`, '', 'warning');
                 }
             }
 
@@ -1261,11 +1262,11 @@ export async function handleTCPOutBound(
             if (hasProxyPool && !triedHops.has('pool')) {
                 triedHops.add('pool');
                 try {
-                    log(`retry: attempting reverse-proxy pool race dial for ${originalAddress}:${originalPort}`);
+                    log(`retry: attempting reverse-proxy pool race dial for ${originalAddress}:${originalPort}`, '', 'debug');
                     const { socket: tcpSocket, usedIp } = await connectWithRaceDial(originalAddress, originalPort, rawClientData, log, fetcher, proxyPoolForDial, (s) => remoteSocket.track?.(s));
 
                     tcpSocket.closed
-                        .catch(error => console.log('reverse-proxy pool TCP socket closed error', error))
+                        .catch(error => logger.warn('reverse-proxy pool TCP socket closed error', error))
                         .finally(() => safeCloseWebSocket(webSocket));
 
                     log(`reverse-proxy pool connected via ${usedIp}:${originalPort}`);
@@ -1273,8 +1274,7 @@ export async function handleTCPOutBound(
                     remoteSocketToWS(tcpSocket, webSocket, VLResponseHeader, null, log);
                     return;
                 } catch (poolErr) {
-                    log(`retry: reverse-proxy pool failed: ${safeErrorMessage(poolErr)}`);
-                    console.warn(`Reverse-proxy pool failed: ${poolErr}`);
+                    logger.warn('retry: reverse-proxy pool failed:', poolErr);
                 }
             }
 
@@ -1282,12 +1282,12 @@ export async function handleTCPOutBound(
             if (hasOfficialPool && !triedHops.has('official')) {
                 triedHops.add('official');
                 try {
-                    log(`retry: attempting CF official IP pool race dial for ${originalAddress}:${originalPort}`);
+                    log(`retry: attempting CF official IP pool race dial for ${originalAddress}:${originalPort}`, '', 'debug');
                     // 官方池不特殊化：与反代池同一条路（探测 + 接管 → 批次兜底），理由见 connectWithRaceDial 的函数头
                     const { socket: tcpSocket, usedIp } = await connectWithRaceDial(originalAddress, originalPort, rawClientData, log, fetcher, officialPool, (s) => remoteSocket.track?.(s));
 
                     tcpSocket.closed
-                        .catch(error => console.log('CF official pool TCP socket closed error', error))
+                        .catch(error => logger.warn('CF official pool TCP socket closed error', error))
                         .finally(() => safeCloseWebSocket(webSocket));
 
                     log(`CF official pool connected via ${usedIp}:${originalPort}`);
@@ -1295,8 +1295,7 @@ export async function handleTCPOutBound(
                     remoteSocketToWS(tcpSocket, webSocket, VLResponseHeader, null, log);
                     return;
                 } catch (officialErr) {
-                    log(`retry: CF official pool failed: ${safeErrorMessage(officialErr)}`);
-                    console.warn(`CF official pool failed: ${officialErr}`);
+                    logger.warn('retry: CF official pool failed:', officialErr);
                 }
             }
 
@@ -1305,13 +1304,13 @@ export async function handleTCPOutBound(
                 log(`retry: falling back to direct connection for ${originalAddress}:${originalPort}`);
                 const tcpSocket = await connectAndWriteLocal(originalAddress, originalPort, fetcher);
                 tcpSocket.closed
-                    .catch(error => console.log('direct TCP socket closed error', error))
+                    .catch(error => logger.warn('direct TCP socket closed error', error))
                     .finally(() => safeCloseWebSocket(webSocket));
                 remoteSocket.value = tcpSocket;
                 remoteSocketToWS(tcpSocket, webSocket, VLResponseHeader, null, log);
                 return;
             } catch (finalDirectError) {
-                console.error('retry: All connection strategies failed:', finalDirectError);
+                logger.error('retry: All connection strategies failed:', finalDirectError);
                 webSocket.close(1011, `All connection strategies failed: ${safeErrorMessage(finalDirectError)}`);
             }
         } finally {
@@ -1327,7 +1326,7 @@ export async function handleTCPOutBound(
     function watchFirstHopSocket(socket: Socket, label: string): () => void {
         let fallbackStarted = false;
         socket.closed
-            .catch(error => console.log(`${label} TCP socket closed error`, error))
+            .catch(error => logger.warn(`${label} TCP socket closed error`, error))
             .finally(() => {
                 if (!fallbackStarted) safeCloseWebSocket(webSocket);
             });
@@ -1340,11 +1339,11 @@ export async function handleTCPOutBound(
     // 模式 1: prefix (NAT64) - 仅前端显式选择时使用（原逻辑不变，失败不回退）
     if (proxyMode === 'prefix') {
         try {
-            log(`using NAT64 prefix mode for ${originalAddress}:${originalPort}`);
+            log(`using NAT64 prefix mode for ${originalAddress}:${originalPort}`, '', 'debug');
             const { socket: tcpSocket, usedIp } = await connectWithPrefixFallback(originalAddress, originalPort, rawClientData, log, fetcher, (s) => remoteSocket.track?.(s));
             
             tcpSocket.closed
-                .catch(error => console.log('prefix fallback TCP socket closed error', error))
+                .catch(error => logger.warn('prefix fallback TCP socket closed error', error))
                 .finally(() => safeCloseWebSocket(webSocket));
             
             log(`prefix fallback connected via ${usedIp}:${originalPort}`);
@@ -1352,8 +1351,7 @@ export async function handleTCPOutBound(
             remoteSocketToWS(tcpSocket, webSocket, VLResponseHeader, null, log);
             return;
         } catch (error) {
-            log(`prefix fallback failed: ${safeErrorMessage(error)}`);
-            console.warn(`Prefix fallback failed: ${error}`);
+            logger.warn('prefix fallback failed:', error);
             webSocket.close(1011, `Prefix fallback failed: ${safeErrorMessage(error)}`);
             return;
         }
@@ -1384,12 +1382,12 @@ export async function handleTCPOutBound(
             : targetInfo.isIPv4Only
                 ? 'Cloudflare IPv4-only, official-pool-first'
                 : 'Cloudflare range, pool-first';
-        log(`target-check: ${originalAddress} → ${route}`);
+        log(`target-check: ${originalAddress} → ${route}`, '', 'debug');
     }
 
     // 仅走代理但一个代理都没配：退化为直连目标首跳（不再硬断，避免配置缺失直接不可用）
     if (proxyOnly && !hasAnyProxy) {
-        log(`proxy-only: no usable proxy (upstream=${hasUpstreamProxy}, pool=${hasProxyPool}, workerRegion=${workerRegion}), falling back to direct first hop for ${originalAddress}:${originalPort}`);
+        log(`proxy-only: no usable proxy (upstream=${hasUpstreamProxy}, pool=${hasProxyPool}, workerRegion=${workerRegion}), falling back to direct first hop for ${originalAddress}:${originalPort}`, '', 'warning');
     }
 
     // 首跳走代理
@@ -1401,12 +1399,11 @@ export async function handleTCPOutBound(
         if (hasUpstreamProxy) {
             triedHops.add('upstream');
             try {
-                log(`proxy-first: attempting upstream proxy for ${originalAddress}:${originalPort}`);
+                log(`proxy-first: attempting upstream proxy for ${originalAddress}:${originalPort}`, '', 'debug');
                 proxySocket = await connectThroughUpstreamProxy(originalAddress, originalPort, rawClientData, fetcher);
-                if (!proxySocket) log('proxy-first: upstream proxy unavailable (empty or invalid config)');
+                if (!proxySocket) log('proxy-first: upstream proxy unavailable (empty or invalid config)', '', 'warning');
             } catch (upstreamError) {
-                log(`upstream-proxy failed: ${safeErrorMessage(upstreamError)}`);
-                console.warn(`Upstream proxy failed: ${upstreamError}`);
+                logger.warn('upstream-proxy failed:', upstreamError);
             }
         }
 
@@ -1414,12 +1411,11 @@ export async function handleTCPOutBound(
         if (!proxySocket && hasProxyPool) {
             triedHops.add('pool');
             try {
-                log(`proxy-first: attempting race dial through reverse-proxy pool for ${originalAddress}:${originalPort}`);
+                log(`proxy-first: attempting race dial through reverse-proxy pool for ${originalAddress}:${originalPort}`, '', 'debug');
                 const { socket } = await connectWithRaceDial(originalAddress, originalPort, rawClientData, log, fetcher, proxyPoolForDial, (s) => remoteSocket.track?.(s));
                 proxySocket = socket;
             } catch (poolError) {
-                log(`reverse-proxy pool failed: ${safeErrorMessage(poolError)}`);
-                console.warn(`Reverse-proxy pool failed: ${poolError}`);
+                logger.warn('reverse-proxy pool failed:', poolError);
             }
         }
 
@@ -1431,7 +1427,7 @@ export async function handleTCPOutBound(
             remoteSocket.value = activeSocket;
             // 传 retry 回调以便 FIRST_BYTE_TIMEOUT 超时触发回退（仅走代理时回调内直接断连）
             remoteSocketToWS(activeSocket, webSocket, VLResponseHeader, () => {
-                log(`proxy-first: no data within FIRST_BYTE_TIMEOUT, retrying fallback`);
+                log(`proxy-first: no data within FIRST_BYTE_TIMEOUT, retrying fallback`, '', 'warning');
                 releaseProxyFirstSocket();
                 handleRetryConnection();
             }, log);
@@ -1440,7 +1436,7 @@ export async function handleTCPOutBound(
 
         // 首跳代理不可用
         if (proxyOnly) {
-            log(`proxy-only: first hop proxy failed for ${originalAddress}:${originalPort}, closing`);
+            log(`proxy-only: first hop proxy failed for ${originalAddress}:${originalPort}, closing`, '', 'warning');
             webSocket.close(1011, 'Proxy-only mode: proxy connection failed');
             return;
         }
@@ -1469,23 +1465,23 @@ export async function handleTCPOutBound(
             if (hop === 'reverse-proxy') {
                 triedHops.add('pool');
                 try {
-                    log(`pool-first: reverse-proxy pool race dial for ${originalAddress}:${originalPort}`);
+                    log(`pool-first: reverse-proxy pool race dial for ${originalAddress}:${originalPort}`, '', 'debug');
                     const { socket } = await connectWithRaceDial(originalAddress, originalPort, rawClientData, log, fetcher, proxyPoolForDial, (s) => remoteSocket.track?.(s));
                     poolSocket = socket;
                     break;
                 } catch (poolError) {
-                    log(`pool-first reverse-proxy pool failed: ${safeErrorMessage(poolError)}`);
+                    log(`pool-first reverse-proxy pool failed: ${safeErrorMessage(poolError)}`, '', 'warning');
                 }
             } else {
                 triedHops.add('official');
                 try {
-                    log(`pool-first: CF official IP pool race dial for ${originalAddress}:${originalPort}`);
+                    log(`pool-first: CF official IP pool race dial for ${originalAddress}:${originalPort}`, '', 'debug');
                     // 与 retry 路径同口径：官方池不特殊化，走「探测 + 接管 → 批次兜底」
                     const { socket } = await connectWithRaceDial(originalAddress, originalPort, rawClientData, log, fetcher, officialPool, (s) => remoteSocket.track?.(s));
                     poolSocket = socket;
                     break;
                 } catch (officialError) {
-                    log(`pool-first CF official pool failed: ${safeErrorMessage(officialError)}`);
+                    log(`pool-first CF official pool failed: ${safeErrorMessage(officialError)}`, '', 'warning');
                 }
             }
         }
@@ -1497,7 +1493,7 @@ export async function handleTCPOutBound(
             log(`pool-first connected to ${originalAddress}:${originalPort}`);
             remoteSocket.value = activeSocket;
             remoteSocketToWS(activeSocket, webSocket, VLResponseHeader, () => {
-                log('pool-first: no data within FIRST_BYTE_TIMEOUT, retrying fallback');
+                log('pool-first: no data within FIRST_BYTE_TIMEOUT, retrying fallback', '', 'warning');
                 releasePoolFirstSocket();
                 handleRetryConnection();
             }, log);
@@ -1505,7 +1501,7 @@ export async function handleTCPOutBound(
         }
 
         // 池全失败 → 回退阶梯（此处未配上游代理，阶梯里只剩直连兜底）
-        log(`pool-first: all pools failed for ${originalAddress}:${originalPort}, falling back`);
+        log(`pool-first: all pools failed for ${originalAddress}:${originalPort}, falling back`, '', 'warning');
         await handleRetryConnection();
         return;
     }
@@ -1513,7 +1509,7 @@ export async function handleTCPOutBound(
     // 首跳打目标直连（默认模式未配上游代理且目标非 CF / 直连目标模式 / 仅走代理但无代理可退）：
     // 直连竞速拨号；失败或 6s 无首字节 → 回退阶梯（上游代理 → 反代池 → 官方池 → 直连兜底）
     try {
-        log(`attempting direct race dial for ${originalAddress}:${originalPort}`);
+        log(`attempting direct race dial for ${originalAddress}:${originalPort}`, '', 'debug');
         const { socket: tcpSocket, usedIp } = await connectWithDirectRaceDial(originalAddress, originalPort, rawClientData, log, fetcher, (s) => remoteSocket.track?.(s));
 
         const releaseDirectFirstSocket = watchFirstHopSocket(tcpSocket, 'direct race dial');
@@ -1522,14 +1518,13 @@ export async function handleTCPOutBound(
         remoteSocket.value = tcpSocket;
         // 关键对齐 cfnew：传 retry 回调，直连握手成功但 6s 首字节超时无数据时触发回退重试！
         remoteSocketToWS(tcpSocket, webSocket, VLResponseHeader, () => {
-            log(`direct race dial: no data within FIRST_BYTE_TIMEOUT, retrying fallback`);
+            log(`direct race dial: no data within FIRST_BYTE_TIMEOUT, retrying fallback`, '', 'warning');
             releaseDirectFirstSocket();
             handleRetryConnection();
         }, log);
         return;
     } catch (directError) {
-        log(`direct race dial failed: ${safeErrorMessage(directError)}`);
-        console.warn(`Direct race dial failed: ${directError}`);
+        logger.warn('direct race dial failed:', directError);
         await handleRetryConnection();
         return;
     }
@@ -1877,7 +1872,7 @@ async function remoteSocketToWS(
     webSocket: WebSocket,
     VLResponseHeader: Uint8Array<ArrayBuffer> | null,
     retry: Function | null,
-    log: Function
+    log: ScopedLogFn
 ) {
     let vlHeader = VLResponseHeader;
     let hasIncomingData = false;
@@ -1934,8 +1929,8 @@ async function remoteSocketToWS(
     let budgetExceeded = false;
     // 1 秒粒度仪表：默认跟随面板 Log Level=debug；`WS_DOWNLINK_STATS=1` 可单独打开
     // （运维只想快照一行吞吐、不想为此改面板设置；测试也用它，避免依赖 KV 里的 settings）
-    const statsOn = (globalThis as any).settings?.logLevel === 'debug'
-        || envNumber('WS_DOWNLINK_STATS', 0) > 0;
+    const statsForced = envNumber('WS_DOWNLINK_STATS', 0) > 0;
+    const statsOn = isLogLevelEnabled('debug') || statsForced;
     let statAt = Date.now();
     let statBytes = 0;
     let statFrames = 0;
@@ -1949,7 +1944,7 @@ async function remoteSocketToWS(
         log(`downlink ${(statBytes / secs / 1024).toFixed(0)}KiB/s frames=${statFrames}`
             + ` maxBlock=${statMaxBlock}B total=${(session.sent / 1048576).toFixed(1)}MiB`
             + (governor ? ` cap=${downlinkRate}B/s capWait=${governor.takeWaited()}ms/${elapsed}ms` : ' cap=off')
-            + (byteBudget ? ` budget=${byteBudget}B` : ' budget=off'));
+            + (byteBudget ? ` budget=${byteBudget}B` : ' budget=off'), '', statsForced ? 'forceInfo' : 'info');
         statAt = now;
         statBytes = 0;
         statFrames = 0;
@@ -1999,7 +1994,7 @@ async function remoteSocketToWS(
             // 会话字节预算：超限即主动收口。计数是**会话级**的（B-13），回退重挂不清零。
             session.sent += chunk.byteLength;
             if (byteBudget && session.sent > byteBudget) {
-                log(`session downlink budget ${(byteBudget / 1048576).toFixed(0)}MiB reached, closing (client reconnects)`);
+                log(`session downlink budget ${(byteBudget / 1048576).toFixed(0)}MiB reached, closing (client reconnects)`, '', 'warning');
                 budgetExceeded = true;
                 break;
             }
@@ -2034,8 +2029,11 @@ async function remoteSocketToWS(
         // B-23：这里原先是 `catch (error)` 但 error 从未被使用 —— 下行泵把**所有**上游读错误
         // 静默压成「关 WS」，客户端看到 1005 正常关闭、日志里一片空白。
         // 「播放中途断流」这类问题因此完全无法从服务端定位。已有流量之后才报的错才值得记一行。
-        if (hasIncomingData && !budgetExceeded) {
-            log(`downlink error after ${(session.sent / 1024).toFixed(0)}KiB: ${safeErrorMessage(error)}`);
+        // 只记「传输中远端真的出错」：若本侧已关闭 WS（readyState 不再是 OPEN），
+        // 这里的读失败只是关 socket / 取消 response body 后的收口回声（XHTTP 的 fake WS 同样落终态），
+        // 不应再按 downlink warning 刷屏。
+        if (hasIncomingData && !budgetExceeded && webSocket.readyState === WS_READY_STATE_OPEN) {
+            log(`downlink error after ${(session.sent / 1024).toFixed(0)}KiB: ${safeErrorMessage(error)}`, '', 'warning');
         }
         // 首字节到达前的读错误会由下方统一触发 retry：这条 WS 必须留给新 socket 用
         const retryPending = !hasIncomingData && !hasRetryFired && retry !== null;
@@ -2087,7 +2085,7 @@ export function runWsCleanupHooks(webSocket: WebSocket): void {
     if (!hooks) return;
     wsCleanupHooks.delete(webSocket);
     for (const hook of hooks) {
-        try { hook(); } catch (error) { console.error('ws cleanup hook failed', error); }
+        try { hook(); } catch (error) { logger.error('ws cleanup hook failed', error); }
     }
 }
 
@@ -2130,7 +2128,7 @@ function sessionWatchdogMs(idleMs: number, maxMs: number): number {
 }
 
 /** 生效值只在 env 变化时打一行（对齐 camouflage 的预算日志），便于灰度期核对 */
-function logSessionLimitsOnce(idleMs: number, maxMs: number, log: Function): void {
+function logSessionLimitsOnce(idleMs: number, maxMs: number, log: ScopedLogFn): void {
     if (!sessionLimitsGate.isNew(`${idleMs}/${maxMs}`)) return;
     log(`session guard: idle=${idleMs ? `${idleMs / 1000}s` : 'off'} max=${maxMs ? `${maxMs / 1000}s` : 'off'}`);
 }
@@ -2139,7 +2137,7 @@ function logSessionLimitsOnce(idleMs: number, maxMs: number, log: Function): voi
  * 为一条 WS 会话启动看门狗。必须在 `webSocket.accept()` 之后调用。
  * 到期收口走 onExpire（一次性，由 createSessionWatchdog 保证），外部收口走清理钩子。
  */
-export function startWsSessionGuard(webSocket: WebSocket, log: Function): void {
+export function startWsSessionGuard(webSocket: WebSocket, log: ScopedLogFn): void {
     const { idleMs, maxMs } = wsSessionLimits();
     logSessionLimitsOnce(idleMs, maxMs, log);
     // 两项都关（显式 0）：不登记、不挂清理钩子 —— 关掉的保护不该在每条连接上留一份残留
@@ -2153,7 +2151,7 @@ export function startWsSessionGuard(webSocket: WebSocket, log: Function): void {
         isAlive: () => webSocket.readyState === WS_READY_STATE_OPEN,
         onExpire: (reason: string): void => {
             wsSessionGuards.delete(webSocket);
-            log(`session ${reason}，主动关闭（客户端会立即重连）`);
+            log(`session ${reason}，主动关闭（客户端会立即重连）`, '', 'warning');
             safeCloseWebSocket(webSocket);
         }
     });
@@ -2186,7 +2184,7 @@ const WS_UPLINK_HIGH_WATER = 64 * 1024;
 export function makeReadableWebSocketStream(
     webSocketServer: WebSocket,
     earlyDataHeader: string,
-    log: Function,
+    log: ScopedLogFn,
     maxQueuedBytes: number
 ): ReadableStream<ArrayBuffer> {
     let readableStreamCancel = false;
@@ -2199,7 +2197,7 @@ export function makeReadableWebSocketStream(
                 // 内存无界增长 → 持续 GC（GC 时间全额计入 CPU）→ 1102。
                 const desired = controller.desiredSize;
                 if (desired !== null && -desired > maxQueuedBytes) {
-                    log(`uplink backlog ${-desired}B exceeds ${maxQueuedBytes}B, closing WS`);
+                    log(`uplink backlog ${-desired}B exceeds ${maxQueuedBytes}B, closing WS`, '', 'warning');
                     readableStreamCancel = true;
                     safeCloseWebSocket(webSocketServer);
                     // 用 error() 而不是 close()：close 会让泵把队列里剩余的最多 maxQueuedBytes
@@ -2221,7 +2219,7 @@ export function makeReadableWebSocketStream(
                 // B-22：close/error 之后迟到的 message 同样会对已关闭/已 error 的 controller 抛 TypeError。
                 // 两处都在这里收口：过滤 text 帧，enqueue 失败即丢帧（不需要为此关掉整条会话）。
                 if (typeof event.data === 'string') {
-                    log('ignoring text frame on uplink');
+                    log('ignoring text frame on uplink', '', 'warning');
                     return;
                 }
                 try {
@@ -2238,7 +2236,7 @@ export function makeReadableWebSocketStream(
             });
 
             webSocketServer.addEventListener("error", (err) => {
-                log("webSocketServer has error");
+                log("webSocketServer has error", '', 'error');
                 runWsCleanupHooks(webSocketServer);
                 controller.error(err);
             });
@@ -2246,11 +2244,11 @@ export function makeReadableWebSocketStream(
             const { earlyData, error } = base64ToArrayBuffer(earlyDataHeader);
 
             if (error) {
-                // early-data 解析失败：**默认可见**地记一笔（不走 logLevel 门控），
+                // early-data 解析失败：默认只记 warning，不因坏的可选加速头直接断连；
                 // 然后**忽略这段坏数据、继续等真正的首包**。
                 // 改前是 controller.error() 直接断连 —— 客户端随后本可正常发首包，却整条连接被拒，属误伤；
                 // early data 只是可选的加速路径（sec-websocket-protocol），坏掉不该导致连接失败。
-                log(`early data parse failed: ${safeErrorMessage(error)}`);
+                log(`early data parse failed: ${safeErrorMessage(error)}`, '', 'warning');
             } else if (earlyData) {
                 controller.enqueue(earlyData);
             }
@@ -2291,7 +2289,7 @@ export function safeCloseTcpSocket(socket: Socket | null) {
         try {
             socket.close();
         } catch (error) {
-            console.error("Failed to close TCP socket:", error);
+            logger.error("Failed to close TCP socket:", error);
         }
     }
 }
@@ -2302,6 +2300,6 @@ export function safeCloseWebSocket(socket: WebSocket) {
             socket.close();
         }
     } catch (error) {
-        console.error('safeCloseWebSocket error', error);
+        logger.error('safeCloseWebSocket error', error);
     }
 }

@@ -1,3 +1,5 @@
+import { logger } from '@logger';
+
 interface WarpKeys {
     publicKey: string;
     privateKey: string;
@@ -66,7 +68,7 @@ export async function fetchWarpAccounts(env: Env): Promise<WarpAccountsResult> {
         return { accounts: warpAccounts, fallback: false };
 
     } catch (error) {
-        console.error(
+        logger.error(
             'Failed to fetch new WARP accounts:', 
             error instanceof Error ? error.message : String(error)
         );

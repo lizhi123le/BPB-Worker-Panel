@@ -9,6 +9,7 @@ import {
 } from "./camouflage";
 // S-03：CF-Connecting-IP 的唯一取用点（含形态校验，非法即视为无 IP）
 import { clientIp } from "./client-ip";
+import { logger } from "./logger";
 
 /**
  * 非内置路径守卫 — 对齐 cfnew 的安全三件套：
@@ -63,7 +64,7 @@ export async function guardPermanentBlacklist(
 
     if (!await isPermanentBlacklisted(ip, kv)) return null;
 
-    console.warn(`[永久黑名单] IP ${ip} 命中永久黑名单，直接拦截`);
+    logger.warn(`[永久黑名单] IP ${ip} 命中永久黑名单，直接拦截`);
     return await cf1101RateLimitedResponse(reqURL.host, ip);
 }
 
@@ -116,7 +117,7 @@ export async function guardNonBuiltinPath(
         // F17：内存 Map 是 isolate 私有的，换边缘即可把计数清零；内存未超限时再看一次
         // KV 里的跨边缘计数（每 IP 每窗口至多 1 次读，KV 未绑定/读失败一律放行）。
         if (!checkRateLimit(ip) || !(await checkRateLimitShared(kv, ip))) {
-            console.warn(`[速率限制] IP ${ip} 超过非管理员路径请求限制`);
+            logger.warn(`[速率限制] IP ${ip} 超过非管理员路径请求限制`);
             if (kv) await writeRateLimitKV(kv, ip, ctx);
             // B-10：只有「看着像扫描探测」的请求才推进违规计数（阈值 22 → 永久封禁，成员无 TTL）。
             // 伪装站首页一次加载就能并发 6+ 个字典外静态资源，原本足够把一个**正常访客**

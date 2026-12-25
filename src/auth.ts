@@ -1,5 +1,6 @@
 import { SignJWT, jwtVerify } from 'jose';
 import { HttpStatus, isKvBound, respond, safeErrorMessage } from '@common';
+import { logger } from '@logger';
 import { checkAuthRateLimit, recordAuthFailure, resetAuthRateLimit } from './common/ratelimit';
 // S-03：IP 只从校验过的取用点拿（非法头视为无 IP，不拿假键记账）
 import { clientIp } from './common/client-ip';
@@ -70,7 +71,7 @@ export async function generateJWTToken(request: Request, env: Env): Promise<Resp
     // 顺序很重要：必须排在读取 KV 之前。否则已被限流的爆破请求仍会逐次消耗 kv.get('pwd')
     // 的读额度——限流只挡住「继续试密码」，却挡不住「继续烧 KV 读」。超限后这里直接返回，0 次 KV 读。
     if (!checkAuthRateLimit(ip)) {
-        console.warn(`[认证限流] IP ${ip} 登录失败次数超限`);
+        logger.warn(`[认证限流] IP ${ip} 登录失败次数超限`);
         await new Promise(r => setTimeout(r, 1500));
         return respond(false, HttpStatus.UNAUTHORIZED, 'Wrong password.');
     }
@@ -110,7 +111,7 @@ export async function initializePassword(request: Request, env: Env): Promise<Re
     }
 
     if (!isKvBound(env)) {
-        console.warn('[首访设置口令] KV 未绑定，管理员口令无法保存');
+        logger.warn('[首访设置口令] KV 未绑定，管理员口令无法保存');
         return respond(
             false,
             HttpStatus.INTERNAL_SERVER_ERROR,
@@ -122,7 +123,7 @@ export async function initializePassword(request: Request, env: Env): Promise<Re
 
     // 顺序与 generateJWTToken 一致：限流判定排在一切 KV 读之前（超限时 0 次 KV 读）
     if (!checkAuthRateLimit(ip)) {
-        console.warn(`[认证限流] IP ${ip} 首访设置口令请求超限`);
+        logger.warn(`[认证限流] IP ${ip} 首访设置口令请求超限`);
         await new Promise(r => setTimeout(r, 1500));
         return respond(false, HttpStatus.UNAUTHORIZED, 'Too many failed attempts. Please try again later.');
     }
@@ -173,14 +174,14 @@ export async function Authenticate(request: Request, env: Env): Promise<boolean>
         // KV 未绑定（登录页首访流程允许这种部署打开页面）时先短路：不短路的话
         // `env.kv.get` 会抛 TypeError 被这里的 catch 吞掉，日志里留下一段与真实原因无关的堆栈。
         if (!isKvBound(env)) {
-            console.log('KV is not bound, authentication skipped.');
+            logger.warn('KV is not bound, authentication skipped.');
             return false;
         }
 
         const secretKey = await env.kv.get('secretKey');
 
         if (secretKey === null) {
-            console.log("Secret key not found in KV.");
+            logger.info("Secret key not found in KV.");
             return false;
         }
 
@@ -189,7 +190,7 @@ export async function Authenticate(request: Request, env: Env): Promise<boolean>
         const token = cookie ? cookie[2] : null;
 
         if (!token) {
-            console.log('Unauthorized: Token not available!');
+            logger.warn('Unauthorized: Token not available!');
             return false;
         }
 
@@ -199,14 +200,14 @@ export async function Authenticate(request: Request, env: Env): Promise<boolean>
         // 「unified.ts 不回写 UUID」「错误页凭据脱敏」的既有裁决直接冲突。
         // 只保留前 4 位用于把同一会话的多条日志串起来，不足以还原凭据（UUID 有 122 bit 熵）。
         const uid = String((payload as { userID?: unknown }).userID ?? '');
-        console.log(`Successfully authenticated (user ${uid.slice(0, 4)}…)`);
+        logger.info(`Successfully authenticated (user ${uid.slice(0, 4)}…)`);
 
         return true;
     } catch (error) {
         // 只留一行原因，**不要**打整个 Error：这条路径对任何携带伪造/过期 jwtToken 的请求都会走到
         // （/panel/* 在鉴权前就可达），打 Error 会把完整堆栈写进 Worker 日志 —— 一个 Cookie 就能灌日志。
         // jose 验签失败带 code（如 ERR_JWS_SIGNATURE_VERIFICATION_FAILED），优先用它，便于日志检索。
-        console.log(`Authentication failed: ${(error as { code?: string })?.code || safeErrorMessage(error)}`);
+        logger.warn(`Authentication failed: ${(error as { code?: string })?.code || safeErrorMessage(error)}`);
         return false;
     }
 }

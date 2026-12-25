@@ -9,11 +9,11 @@
  * 两份输出一旦漂移（mode / 路径 / xPadding 头名键名任一不一致），同一份订阅在两类客户端上
  * 就会填出不同的请求特征，而「看着有节点、实际连不上」的问题在 smoke 里完全发现不了。
  *
- * 另外三件事必须钉住：
+ * 另外几件事必须钉住：
  *   · 出厂默认 xpConfigs=false —— 关闭时 raw 订阅的节点形态与改动前完全一致（回归钉）；
  *   · ?app=sing-box 的 raw 订阅不含 xhttp 节点（sing-box 原生没有该传输，混进去只会丢节点）；
- *   · /sub/normal 的 sing-box 订阅按 cfnew-panel 约定沿用 WS 传输接入同一 Worker（tag 带 ` XHTTP` 后缀），
- *     绝不能下发 type:"xhttp"（sing-box 解析失败会让整份配置不可用）；
+ *   · /sub/normal 的 sing-box 订阅**完全不下发 XHTTP**（既不生成 type:"xhttp"，也不再派生
+ *     「XHTTP 走 WS」的重复节点 —— 后者与同地址 WS 节点是同一个出口，纯属冗余）；
  *   · XHTTP outbound 不进「最佳延迟」balancer/urltest（不改变既有 WS 节点组的行为）。
  *
  * 实现方式：与 random-path.test.mjs 同构 —— 父进程先 seed 出一份完整出厂设置（补 cleanIPs，
@@ -453,6 +453,11 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
     check('Xray JSON：XHTTP outbound 是 VLESS 且带 xhttpSettings 的 path/mode/host/extra',
         jsonX.length > 0 && jsonX.every((row) => row.protocol === 'vless' && row.path && row.mode === 'stream-one' && row.host && row.extra),
         JSON.stringify(jsonX.map((r) => ({ p: r.protocol, path: r.path, mode: r.mode, host: r.host, extra: !!r.extra }))));
+    check('Xray JSON：XHTTP 的 xhttpSettings.path 末尾带 ?ed=（与 raw URI 同形，ed 在 2048..2560）',
+        jsonX.length > 0 && jsonX.every((row) =>
+            DICT_PATH_RE.test(stripEd(row.path)) && inEdRange(edOf(row.path))) &&
+            new Set(jsonX.map((row) => edOf(row.path))).size === jsonX.length,
+        JSON.stringify(jsonX.map((r) => r.path)));
     check('Xray JSON：xhttpSettings.extra 与 raw extra 同源（header/key 由 UUID 派生）',
         jsonX.length > 0 && jsonX.every((row) => row.extra &&
             Object.entries(EXPECTED_XPADDING).every(([key, value]) => row.extra[key] === value)),
@@ -491,6 +496,11 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
         cOnX.length > 0 && cOnX.every((p) => p.type === 'vless' && p.xpOpts &&
             p.xpOpts.path && p.xpOpts.host && p.xpOpts.mode === 'stream-one'),
         JSON.stringify(cOnX.map((p) => ({ type: p.type, opts: p.xpOpts }))));
+    check('Clash：xhttp-opts.path 末尾带 ?ed=（与 raw URI 同形，ed 在 2048..2560 且两两不同）',
+        cOnX.length > 0 &&
+            cOnX.every((p) => DICT_PATH_RE.test(stripEd(p.xpOpts.path)) && inEdRange(edOf(p.xpOpts.path))) &&
+            new Set(cOnX.map((p) => edOf(p.xpOpts.path))).size === cOnX.length,
+        JSON.stringify(cOnX.map((p) => p.xpOpts.path)));
     check('Clash：xhttp-opts 的 x-padding-* 与 UUID 派生一致（与 raw/xray 同源）',
         cOnX.length > 0 && cOnX.every((p) => p.xpOpts &&
             p.xpOpts['x-padding-obfs-mode'] === EXPECTED_XPADDING.xPaddingObfsMode &&
@@ -514,64 +524,37 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
             cOnX.every((p) => group.proxies.includes(p.name))),
         JSON.stringify(clashOn.groups.map((g) => ({ name: g.name, type: g.type }))));
 
-    // ── (f) sing-box：内核没有原生 xhttp transport
-    // 按 cfnew-panel（src/singbox.mjs）的约定：沿用一个 WS 传输接到同一个 Worker，tag 保留 ` XHTTP` 后缀。
-    // 一旦这里被改成 type:"xhttp"，sing-box 会整份配置报错（不是跳过该节点）→ 订阅直接不可用。
+    // ── (f) sing-box：**不下发 XHTTP**（内核没有原生 xhttp transport，派生的「XHTTP 走 WS」等价节点
+    // 与同地址 WS 节点完全重复，已删除）。这里要钉的是「开关打开也不多出任何节点」。
+    // 一旦有人改回下发 `type:"xhttp"`，sing-box 会整份配置报错（不是跳过该节点）→ 订阅直接不可用。
     const sbOn = load('sb-on').singbox;
     const sbOff = load('sb-off').singbox;
     const sbFixed = load('sb-fixed').singbox;
     const isSbXp = (node) => node.tag.endsWith(' XHTTP');
-    const sbWsVless = (cfg) => cfg.outbounds.filter((o) => o.type === 'vless' && o.transportType === 'ws' && !isSbXp(o));
+    const sbWsVless = (cfg) => cfg.outbounds.filter((o) => o.type === 'vless' && o.transportType === 'ws');
     const sbOnX = sbOn.outbounds.filter(isSbXp);
     const sbOffX = sbOff.outbounds.filter(isSbXp);
-    const sbWsByKey = new Map();
-    for (const node of sbWsVless(sbOn)) sbWsByKey.set(`${node.server}:${node.serverPort}`, node);
-    const sbPairs = sbOnX.map((node) => ({ node, ws: sbWsByKey.get(`${node.server}:${node.serverPort}`) }));
-    const sbXhttpTags = new Set(sbOnX.map((node) => node.tag));
-    const sbUrlTests = sbOn.outbounds.filter((node) => node.type === 'urltest');
-    const sbSelector = sbOn.outbounds.find((node) => node.type === 'selector' && node.tag === '✅ Selector');
+    // 整份配置里不允许出现任何 xhttp 痕迹（既不能是 transport 名，也不能是节点 tag）
+    const sbHasXhttp = (cfg) => {
+        const raw = JSON.stringify(cfg.outbounds);
+        return raw.includes('"xhttp"') || cfg.outbounds.some(isSbXp);
+    };
+    const sbTagList = (cfg) => cfg.outbounds.map((n) => n.tag);
 
     check('sing-box：xpConfigs=false 时没有任何 tag 以「 XHTTP」结尾的出站', sbOffX.length === 0,
         JSON.stringify(sbOffX.map((n) => n.tag)));
-    check('sing-box：关闭开关时 WS VLESS 出站数与 tag 集合与开启后逐字一致（回归钉）',
-        sbWsVless(sbOff).length > 0 && sbWsVless(sbOff).length === sbWsVless(sbOn).length &&
-            JSON.stringify(sbWsVless(sbOff).map((n) => n.tag).sort()) ===
-                JSON.stringify(sbWsVless(sbOn).map((n) => n.tag).sort()),
-        `off=${JSON.stringify(sbWsVless(sbOff).map((n) => n.tag))} on=${JSON.stringify(sbWsVless(sbOn).map((n) => n.tag))}`);
-    check('sing-box：xpConfigs=true 时出现「<WS VLESS tag> XHTTP」的 VLESS 出站',
-        sbOnX.length > 0 && sbOnX.every((node) => node.type === 'vless'),
+    check('sing-box：xpConfigs=true 时同样不生成任何「 XHTTP」出站（开关不新增节点）', sbOnX.length === 0,
         JSON.stringify(sbOnX.map((n) => ({ tag: n.tag, type: n.type }))));
-    check('sing-box：XHTTP 沿用 WS 传输（transport.type=ws）且 path 符合随机路径规则',
-        sbOnX.length > 0 && sbOnX.every((node) =>
-            node.transportType === 'ws' && DICT_PATH_RE.test(node.transportPath) && !node.transportPath.includes('?')),
-        JSON.stringify(sbOnX.map((n) => ({ type: n.transportType, path: n.transportPath }))));
-    check('sing-box：XHTTP 与同地址 WS 节点的 server/server_port/tls.server_name/transport.headers.Host 一致',
-        sbPairs.length > 0 && sbPairs.every(({ node, ws }) => ws &&
-            node.server === ws.server && node.serverPort === ws.serverPort &&
-            node.tlsServerName === ws.tlsServerName && node.hostHeader === ws.hostHeader),
-        JSON.stringify(sbPairs.map(({ node, ws }) => ({ x: [node.server, node.serverPort, node.tlsServerName, node.hostHeader], ws: ws ? [ws.server, ws.serverPort, ws.tlsServerName, ws.hostHeader] : null }))));
-    check('sing-box：XHTTP 的 max_early_data/early_data_header_name 与 WS 节点同形',
-        sbPairs.length > 0 && sbPairs.every(({ node, ws }) => ws &&
-            typeof node.maxEarlyData === 'number' && node.maxEarlyData > 0 &&
-            node.earlyDataHeaderName === ws.earlyDataHeaderName &&
-            node.earlyDataHeaderName === 'Sec-WebSocket-Protocol'),
-        JSON.stringify(sbPairs.map(({ node, ws }) => ({ x: [node.maxEarlyData, node.earlyDataHeaderName], ws: ws ? [ws.maxEarlyData, ws.earlyDataHeaderName] : null }))));
-    check('sing-box：XHTTP tag =「同地址 WS VLESS tag + XHTTP」',
-        sbPairs.length > 0 && sbPairs.every(({ node, ws }) => ws && node.tag === `${ws.tag} XHTTP`),
-        JSON.stringify(sbPairs.map(({ node, ws }) => ({ x: node.tag, ws: ws ? `${ws.tag} XHTTP` : null }))));
-    check('sing-box：XHTTP 出站数 == 地址类 WS VLESS 出站数',
-        sbOnX.length > 0 && sbOnX.length === sbWsVless(sbOn).length,
-        `xhttp=${sbOnX.length} wsVless=${sbWsVless(sbOn).length}`);
-    check('sing-box：XHTTP 出现在 ✅ Selector 的成员里（UI / ACL 可选）',
-        !!sbSelector && sbOnX.length > 0 && sbOnX.every((node) => sbSelector.memberTags.includes(node.tag)),
-        JSON.stringify(sbSelector ? sbSelector.memberTags : null));
-    check('sing-box：XHTTP 不在任何 urltest（最佳延迟 🚀）分组成员里',
-        sbUrlTests.length > 0 && sbUrlTests.every((group) => !group.memberTags.some((tag) => sbXhttpTags.has(tag))),
-        JSON.stringify(sbUrlTests.map((g) => ({ tag: g.tag, hit: g.memberTags.filter((t) => sbXhttpTags.has(t)) }))));
-    check('sing-box：randomPath=false 时 XHTTP 的 transport.path 固定为 /',
-        sbFixed.outbounds.filter(isSbXp).length > 0 &&
-            sbFixed.outbounds.filter(isSbXp).every((node) => node.transportPath === '/'),
-        JSON.stringify(sbFixed.outbounds.filter(isSbXp).map((n) => n.transportPath)));
+    check('sing-box：开关打开/关闭时出站数量与 tag 集合逐字一致（XHTTP 不占用 usedEds / 备注编号）',
+        sbWsVless(sbOff).length > 0 &&
+            JSON.stringify(sbTagList(sbOff).sort()) === JSON.stringify(sbTagList(sbOn).sort()),
+        `off=${JSON.stringify(sbTagList(sbOff))} on=${JSON.stringify(sbTagList(sbOn))}`);
+    check('sing-box：randomPath=false 时同样不生成 XHTTP 出站',
+        !sbHasXhttp(sbFixed) && sbFixed.outbounds.length > 0,
+        JSON.stringify(sbFixed.outbounds.filter(isSbXp).map((n) => n.tag)));
+    check('sing-box：配置里不出现 transport "xhttp"（内核不认识，会让整份配置报错）',
+        !sbHasXhttp(sbOn) && !sbHasXhttp(sbOff) && !sbHasXhttp(sbFixed),
+        'outbounds 里出现了 "xhttp"');
 
     // ── (g) 连接复用（XMUX）：env XP_XMUX 三份输出 + 一份必须缺席
     // 契约来源：Xray 文档 XHTTPObject 的 extra.xmux（camelCase、六项写全）；

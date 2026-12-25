@@ -1,4 +1,5 @@
 import { evictOldest, withTimeout } from "@common";
+import { logger } from "./logger";
 
 /**
  * 非内置路径速率限制 — 对齐 cfnew：
@@ -251,7 +252,7 @@ export async function checkRateLimitShared(kv: KVNamespace | undefined, ip: stri
             return false;
         }
     } catch (e) {
-        console.warn('[速率限制] KV 共享态读取失败，按内存判定放行:', (e as Error)?.message ?? String(e));
+        logger.warn('[速率限制] KV 共享态读取失败，按内存判定放行:', (e as Error)?.message ?? String(e));
     }
     return true;
 }

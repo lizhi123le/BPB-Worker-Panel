@@ -14,6 +14,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'fs';
 import { pathToFileURL } from 'url';
+// 这些用例断言的是协议行为/日志文案，不是日志过滤本身；显式给 debug 等级，
+// 避免把“默认 warning 会隐藏 info 日志”误判成功能回归。日志等级过滤由 log-level.test.mjs 覆盖。
+globalThis.__VERSION__ ??= 'test';
+const { DEFAULT_SETTINGS } = await import('../src/common/defaults.ts');
 
 export const BUNDLE = '.build/worker.reference.js';
 export const UUID = '11111111-2222-4333-8444-555555555555';
@@ -143,7 +147,10 @@ export function makeEnv(overrides = {}) {
         SUB_PATH: 'ws-test-sub-path',
         DOH_URL: 'https://cloudflare-dns.com/dns-query',
         FALLBACK: 'www.hcaptcha.com',
-        kv: makeKv(),
+        kv: makeKv({
+            proxySettings: JSON.stringify({ ...DEFAULT_SETTINGS, logLevel: 'debug' }),
+            proxySettings_ver: 'test-log-level-debug'
+        }),
         ...overrides
     };
 }

@@ -1,4 +1,5 @@
 import { init, initHttp, initWs, setSettings, assertRequiredCredentials } from '@init';
+import { logger } from '@logger';
 import {
 	fallback,
 	serveIcon,
@@ -89,7 +90,7 @@ export default {
 					|| !!(wsAdminPath && wsSegments[0].toLowerCase() === wsAdminPath)
 					|| isPathInDictionary(wsSegments);
 				if (!wsPathAllowed) {
-					console.warn(`[路径字典] WS 升级路径 ${wsPathName} 不在公共路径字典内，按伪造探测拦截`);
+					logger.warn(`[路径字典] WS 升级路径 ${wsPathName} 不在公共路径字典内，按伪造探测拦截`);
 					// S-03：页面里的 IP 只取校验过的形态（非法头按空串渲染）
 					return await cf1101RateLimitedResponse(new URL(request.url).host, clientIp(request));
 				}
@@ -157,7 +158,7 @@ export default {
 						// 而 subPath 随订阅分发 ⇒ 这里必须自带每 IP 频率限制（env 可关，见 ratelimit.ts）。
 						const dohIp = clientIp(request);
 						if (!checkDohRateLimit(dohIp)) {
-							console.warn('[DoH 限流] 该 IP 的 DNS 查询频率超限');
+							logger.warn('[DoH 限流] 该 IP 的 DNS 查询频率超限');
 							return new Response(null, { status: 429 });
 						}
 						recordDohRequest(dohIp);

@@ -4,6 +4,7 @@ import { base64DecodeUtf8, KV_READ_TIMEOUT_MS, safeErrorMessage, withTimeout } f
 import { getKvCache, setKvCache, clearKvCache } from './kv-cache';
 // 零依赖的出厂默认值：只作「字段类型基准」，绝不写入 KV、也不当作当前值使用
 import { DEFAULT_SETTINGS } from './common/defaults';
+import { logger, normalizeLogLevel } from '@logger';
 
 /**
  * warpAccounts 读入守卫：KV 里的账号可能被手工改过、或残留旧格式（reserved 空串 / 缺字段），
@@ -230,8 +231,8 @@ export async function getDataset(
             warpAccounts
         };
     } catch (error) {
-        console.log(error);
-        throw new Error(`An error occurred while getting KV: ${safeErrorMessage(error)}`);
+        logger.error(error);
+        throw new Error(`An error occurred while getting KV: ${safeErrorMessage(error)}`, { cause: error });
     }
 }
 
@@ -346,8 +347,8 @@ export async function updateDataset(request: Request, env: Env): Promise<Setting
         // 对齐 cfnew：通过缓存读取当前配置
         currentSettings = await getKvCache(env);
     } catch (error) {
-        console.log(error);
-        throw new Error(`An error occurred while getting current KV settings: ${safeErrorMessage(error)}`);
+        // 由外层（updateSettings 或 getDataset）统一记录一次；这里只补充上下文并保留 cause
+        throw new Error(`An error occurred while getting current KV settings: ${safeErrorMessage(error)}`, { cause: error });
     }
 
     const getParam = async <T extends keyof Settings>(
@@ -368,7 +369,7 @@ export async function updateDataset(request: Request, env: Env): Promise<Setting
             ["antiSanctionDNS"],
             ["enableIPv6"],
             ["fakeDNS"],
-            ["logLevel"],
+            ["logLevel", "logLevel", normalizeLogLevel],
             ["allowLANConnection"],
             ["proxyIPMode"],
             ["regionMatch"],
@@ -481,7 +482,7 @@ export async function updateDataset(request: Request, env: Env): Promise<Setting
                 && !field.startsWith('udpXrayNoise')
         );
         if (unknownFields.length) {
-            console.warn(`[设置写入] 忽略未知字段：${unknownFields.join(', ')}（若为面板新增字段，请同步本文件的 fields 白名单）`);
+            logger.warn(`[设置写入] 忽略未知字段：${unknownFields.join(', ')}（若为面板新增字段，请同步本文件的 fields 白名单）`);
         }
     }
 
@@ -512,10 +513,11 @@ export async function updateDataset(request: Request, env: Env): Promise<Setting
         await env.kv.put("proxySettings_ver", newVer).catch(() => {});
         // 对齐 cfnew：前端保存后直接填充内存缓存，后续请求 0 KV 读取
         setKvCache(updatedSettings, newVer);
+        // 同步当前 isolate，保存日志等级后立即生效（其它 isolate 仍由版本键/缓存刷新收敛）
+        Object.assign(globalThis.settings, updatedSettings);
         return updatedSettings;
     } catch (error) {
-        console.log(error);
-        throw new Error(`An error occurred while updating KV: ${safeErrorMessage(error)}`);
+        throw new Error(`An error occurred while updating KV: ${safeErrorMessage(error)}`, { cause: error });
     }
 }
 

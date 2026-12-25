@@ -271,16 +271,16 @@ async function main() {
     // 16) 调试日志分层：logLevel=debug 时一次解析只落一行，按 layer 计数即可算命中率
     globalThis.caches = { default: new FakeCache() };
     const debugLines = [];
-    const realConsoleLog = console.log;
+    const realConsoleDebug = console.debug;
     globalThis.settings = { logLevel: 'debug' };
-    console.log = (...args) => { debugLines.push(args.join(' ')); };
+    console.debug = (...args) => { debugLines.push(args.join(' ')); };
     try {
         const n = await newIsolate();
         // 首次：L2 miss → DoH；同 isolate 第二次：L1 hit
         await n('log.example.net:443', 'loglayer.example.com', '');
         await n('log.example.net:443', 'loglayer.example.com', '');
     } finally {
-        console.log = realConsoleLog;
+        console.debug = realConsoleDebug;
     }
     check('debug 日志分层：L2 miss / DoH / L1 hit 各一条', () => {
         const lines = debugLines.filter((l) => l.includes('[proxy-pool]'));
@@ -298,12 +298,12 @@ async function main() {
     // 17) 非 debug 级别不输出：默认日志里不能凭空多出噪声
     const quietLines = [];
     globalThis.settings = { logLevel: 'info' };
-    console.log = (...args) => { quietLines.push(args.join(' ')); };
+    console.debug = (...args) => { quietLines.push(args.join(' ')); };
     try {
         const q = await newIsolate();
         await q('quiet.example.net:443', 'quiet.example.com', '');
     } finally {
-        console.log = realConsoleLog;
+        console.debug = realConsoleDebug;
         globalThis.settings = undefined;
     }
     check('非 debug 级别不输出 [proxy-pool] 日志', () => {

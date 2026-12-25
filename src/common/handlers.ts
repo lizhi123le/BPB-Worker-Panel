@@ -9,6 +9,7 @@ import { fetchWarpAccounts } from "@warp";
 import { UnifiedWSHandler } from "@unified";
 import { XP_MODE, buildXpExtra, buildXpNodePath } from "@cores/xp";
 import { base64DecodeUtf8, base64EncodeUtf8, copySafeOutboundHeaders, escapeHtml, htmlResponse, HttpStatus, isKvBound, respond, safeErrorMessage, securityHeaders } from "@common";
+import { logger } from "@logger";
 import { buildEntryPortMap, countryToRegion, cleanProxyShareLink, generateRemark, generateWsPath, getConfigItems, isBareIPv4, isBareIPv6, isCloudflareIP, isCloudflareNetwork, isTlsPort, mapWithConcurrency, OFFICIAL_DIRECT_IPS, parseHostPort, pickEarlyData, pickRandomEch, portsForHost, prependUpstreamItem, probeLatency, PROBE_CONCURRENCY, resetRemarkCounter, resolveDNS, resolveUrlEntries, selectSniHost, splitEntryLine } from "@utils";
 import JSZip from "jszip";
 
@@ -265,11 +266,12 @@ async function updateSettings(request: Request, env: Env): Promise<Response> {
         const proxySettings = await updateDataset(request, env);
         return respond(true, HttpStatus.OK, '', proxySettings);
     } catch (error) {
-        console.log(error);
         // 校验失败：400 + 指明具体非法字段名；此时 KV 未被写入（全有或全无）
         if (error instanceof InvalidSettingsError) {
+            logger.warn(`Invalid settings update rejected: ${error.fields.join(', ')}`);
             return respond(false, HttpStatus.BAD_REQUEST, `Invalid settings value for field(s): ${error.fields.join(', ')}`);
         }
+        logger.error(error);
         return respond(false, HttpStatus.INTERNAL_SERVER_ERROR, `Error occurred while updating settings: ${safeErrorMessage(error)}`);
     }
 }
@@ -291,7 +293,7 @@ async function resetSettings(request: Request, env: Env): Promise<Response> {
         Object.assign(globalThis.settings, defaults);
         return respond(true, HttpStatus.OK, '', defaults);
     } catch (error) {
-        console.log(error);
+        logger.error(error);
         return respond(false, HttpStatus.INTERNAL_SERVER_ERROR, `Error occurred while resetting settings: ${safeErrorMessage(error)}`);
     }
 }
@@ -317,7 +319,7 @@ async function getSettings(request: Request, env: Env): Promise<Response> {
 
         return respond(true, HttpStatus.OK, undefined, data);
     } catch (error) {
-        console.log(error);
+        // getDataset 已在内部记录根因，这里不再重复打同一错误
         return respond(false, HttpStatus.INTERNAL_SERVER_ERROR, `Error occurred while fetching settings: ${safeErrorMessage(error)}`);
     }
 }
@@ -380,7 +382,7 @@ async function getMyIP(request: Request, env: Env): Promise<Response> {
         const geoLocation = await response.json();
         return respond(true, HttpStatus.OK, '', geoLocation);
     } catch (error) {
-        console.error('Error fetching IP address:', error);
+        logger.error('Error fetching IP address:', error);
         return respond(false, HttpStatus.INTERNAL_SERVER_ERROR, `Error fetching IP address: ${safeErrorMessage(error)}`)
     }
 }
@@ -427,7 +429,7 @@ async function getRegionInfo(request: Request, env: Env): Promise<Response> {
             resolvedProxyRegion
         });
     } catch (error) {
-        console.error('Error fetching region info:', error);
+        logger.error('Error fetching region info:', error);
         return respond(false, HttpStatus.INTERNAL_SERVER_ERROR, `Error fetching region info: ${safeErrorMessage(error)}`)
     }
 }
@@ -629,7 +631,7 @@ async function poolProbe(request: Request, env: Env): Promise<Response> {
             fastest: rows.filter(row => row.ok).sort((a, b) => a.ms - b.ms)
         });
     } catch (error) {
-        console.log(error);
+        logger.error(error);
         return respond(false, HttpStatus.INTERNAL_SERVER_ERROR, `Probe failed: ${safeErrorMessage(error)}`);
     }
 }
@@ -810,7 +812,7 @@ async function updateWarpConfigs(request: Request, env: Env): Promise<Response> 
 
         return respond(true, HttpStatus.OK, 'Warp configs updated successfully!');
     } catch (error) {
-        console.log(error);
+        logger.error(error);
         return respond(false, HttpStatus.INTERNAL_SERVER_ERROR, `An error occurred while updating Warp configs: ${safeErrorMessage(error)}`);
     }
 }
@@ -1222,7 +1224,7 @@ async function fetchCustomSubs(subs: string[]): Promise<string> {
             } catch (error) {
                 // 留痕（对齐 utils 里地址列表抓取的 B-53 约定）：自定义订阅静默消失最难排查。
                 // 超时也走这条路径 —— 返回空串、不影响其它订阅。
-                console.warn(`[自定义订阅] ${url} 抓取失败（≤10s 超时或网络错误），已跳过：${safeErrorMessage(error)}`);
+                logger.warn(`[自定义订阅] ${url} 抓取失败（≤10s 超时或网络错误），已跳过：${safeErrorMessage(error)}`);
                 return "";
             }
         })

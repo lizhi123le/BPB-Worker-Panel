@@ -10,6 +10,7 @@ import {
     WS_READY_STATE_OPEN
 } from './common';
 import { envNumber, evictOldest, safeErrorMessage, createSignatureGate, connectTCP } from '@common';
+import { logger, isLogLevelEnabled, writeBackendLog, type BackendLogLevel, type ScopedLogFn } from '@logger';
 
 // 对齐 cfnew c0eb20c（明文源吗 L33-40）：隐私增强 —— 智能剥离随机填充前缀
 // 客户端首包可能携带 [0xED 0x7F][2 字节 padLen][padLen 字节随机填充]，若不剥离直接做
@@ -143,7 +144,7 @@ function wsMaxConnections(): number {
     const { raw, value } = envConnectionLimit('WS_MAX_CONNECTIONS', WS_MAX_CONNECTIONS_DEFAULT);
     if (!connLimitGate.isNew(`${raw}|${value}`)) return value;
     if (value !== raw) {
-        console.warn(`[WS 连接上限] WS_MAX_CONNECTIONS=${raw} 超出 ${CONNECTION_LIMIT_RANGE} 安全范围，按 ${value} 处理`);
+        logger.warn(`[WS 连接上限] WS_MAX_CONNECTIONS=${raw} 超出 ${CONNECTION_LIMIT_RANGE} 安全范围，按 ${value} 处理`);
     }
     return value;
 }
@@ -177,7 +178,7 @@ export async function UnifiedWSHandler(request: Request): Promise<Response> {
     // 先抢名额再 accept：超限时连 socket 都不接，直接回 429（与 XHTTP 的同名响应保持一致）
     const maxConnections = wsMaxConnections();
     if (activeWsConnections >= maxConnections) {
-        console.warn(`[WS 连接上限] 已达 ${maxConnections} 条，拒绝新连接`);
+        logger.warn(`[WS 连接上限] 已达 ${maxConnections} 条，拒绝新连接`);
         return new Response('Too many connections', { status: 429 });
     }
     activeWsConnections++;
@@ -194,21 +195,24 @@ export async function UnifiedWSHandler(request: Request): Promise<Response> {
     let portWithRandomLog = "";
     let protocolType: 'vless' | 'trojan' | null = null;
 
-    const log = (info: string, event?: string) => {
+    const logWith = (level: BackendLogLevel, info: string, event?: string) => {
         // S-04：默认（logLevel=warning）**不**打 `[目标主机:端口]` 前缀 —— 那是用户的浏览历史，
         // 而这条 log 被 handleTCPOutBound / 反代拨号等路径复用，等于把「谁在什么时间访问了哪个域名」
         // 逐连接写进 Workers Logs。只有在面板 Log Level = debug 时才带前缀（排障正需要它）。
-        const prefix = globalThis.settings?.logLevel === 'debug'
+        const prefix = isLogLevelEnabled('debug')
             ? `[${address}:${portWithRandomLog}] `
             : '[WS] ';
-        console.log(`${prefix}${info}`, event || "");
+        writeBackendLog(level, `${prefix}${info}`, event || "");
     };
+    const log: ScopedLogFn = (info, event, level = 'info') => logWith(level, info, event);
+    const logWarn = (info: string, event?: string) => logWith('warning', info, event);
+    const logError = (info: string, event?: string) => logWith('error', info, event);
 
     // 诊断日志：仅当面板「Log Level」设为 debug 时才输出。
     // 协议识别是每条连接都会命中的细节，且它揭示客户端用的是 VLESS 还是 Trojan —— 不该进常规 Worker 日志。
     // 排查首包/填充/early-data 问题时，把面板 Log Level 改成 debug 再复现即可看到。
     const logDebug = (info: string) => {
-        if (globalThis.settings?.logLevel === 'debug') log(info);
+        logWith('debug', info);
     };
 
     // B-15：额度释放只挂在 WS 清理钩子上，而钩子要到 makeReadableWebSocketStream 里才注册
@@ -340,7 +344,7 @@ export async function UnifiedWSHandler(request: Request): Promise<Response> {
     // close reason 固定用通用文案：invalid user / password 之类的拒绝原因只写服务端日志，
     // 回给未认证调用方会重新引入 UUID / 口令 oracle。
     const closeInvalidFirstPacket = (reason: string) => {
-        log(`invalid first packet: ${reason}, closing WS 1008`);
+        logWarn(`invalid first packet: ${reason}, closing WS 1008`);
         try {
             webSocket.close(1008, 'Invalid protocol or authentication failed');
         } catch (_) { /* 已关闭或正在关闭，忽略 */ }
@@ -611,7 +615,7 @@ export async function UnifiedWSHandler(request: Request): Promise<Response> {
     const failUplink = (error: unknown): void => {
         if (uplinkFailed) return;
         uplinkFailed = true;
-        log("readableWebSocketStream pipeTo error", safeErrorMessage(error));
+        logError("readableWebSocketStream pipeTo error", safeErrorMessage(error));
         safeCloseTcpSocket(remoteSocketWrapper.value);
     };
 
@@ -1213,7 +1217,7 @@ function getDNSCache(dnsQueryPacket: Uint8Array): Uint8Array | null {
  * 否则 VLESS/Trojan × 首次/重建 = 四份逐字重复的建连代码。失败时先就地关闭再抛：
  * 此时这条 socket 还没登记清理钩子（WS 也没关），不关就是半开残留（F-11）。
  */
-async function connectDnsUpstream(label: 'VLESS' | 'Trojan', log: Function, fetcher?: any): Promise<Socket> {
+async function connectDnsUpstream(label: 'VLESS' | 'Trojan', log: ScopedLogFn, fetcher?: any): Promise<Socket> {
     const socket = connectTCP({ hostname: '8.8.4.4', port: 53 }, fetcher);
     try {
         await Promise.race([
@@ -1225,7 +1229,7 @@ async function connectDnsUpstream(label: 'VLESS' | 'Trojan', log: Function, fetc
         safeCloseTcpSocket(socket);
         throw connectError;
     }
-    log(`${label} DNS TCP connected to 8.8.4.4:53`);
+    log(`${label} DNS TCP connected to 8.8.4.4:53`, '', 'debug');
     return socket;
 }
 
@@ -1244,7 +1248,7 @@ async function connectDnsUpstream(label: 'VLESS' | 'Trojan', log: Function, fetc
 async function pumpTcpDnsMessages(
     reader: ReadableStreamDefaultReader<Uint8Array>,
     label: 'VLESS' | 'Trojan',
-    log: Function,
+    log: ScopedLogFn,
     onMessage: (dnsPayload: Uint8Array) => void,
     onClosed?: () => void
 ): Promise<void> {
@@ -1265,7 +1269,7 @@ async function pumpTcpDnsMessages(
 
             const chunk = value as Uint8Array;
             if (dnsBuffer.length + chunk.length > DNS_MAX_BUF) {
-                log(`${label} DNS buffer overflow`);
+                log(`${label} DNS buffer overflow`, '', 'warning');
                 // B-16：泵就此退出、socket 却还活着 —— 后续查询会被静默黑洞（写成功、永无响应）。
                 // 标死它，让下一次写触发重建，而不是留一条「能写不能读」的上游。
                 onClosed?.();
@@ -1308,7 +1312,7 @@ async function pumpTcpDnsMessages(
         // B-16：读错误（RST / 半开）与干净 EOF 一样让上游 socket 失效。原实现只记一行日志 →
         // 下一次 write 会抛进上行泵，被当成**隧道级**错误把整条 WS 杀掉 —— 正是本条要消灭的现象，
         // 而 RST 并不比空闲 EOF 少见。标记失效后下一次查询会自动重建（见 openDnsUpstream）。
-        log(`${label} DNS response error: ` + e);
+        log(`${label} DNS response error: ` + e, '', 'warning');
         onClosed?.();
     } finally {
         // F-11：teardown 由外部 close 驱动，此时 reader 已无未决读；仍包 try/catch 以防重复释放
@@ -1332,7 +1336,7 @@ async function pumpTcpDnsMessages(
 function createDnsUpstream(
     webSocket: WebSocket,
     label: 'VLESS' | 'Trojan',
-    log: Function,
+    log: ScopedLogFn,
     onFrame: (dnsPayload: Uint8Array) => void,
     fetcher?: any
 ) {
@@ -1389,7 +1393,7 @@ function createDnsUpstream(
 
 // 导出给 XHTTP 入站复用：UDP(DNS) 帧的拆包/缓存/回填只有这一份实现（含 F-12 兼容形态与全局 DNS 缓存），
 // XHTTP 只需提供一个把「下行帧」写进响应体的假 WebSocket，不必再复制一套 DNS 逻辑。
-export async function handleUDPOutBound(webSocket: WebSocket, VLResponseHeader: Uint8Array<ArrayBuffer> | null, log: Function, protocol: 'vless' | 'trojan', fetcher?: any, trAddrHeader?: Uint8Array) {
+export async function handleUDPOutBound(webSocket: WebSocket, VLResponseHeader: Uint8Array<ArrayBuffer> | null, log: ScopedLogFn, protocol: 'vless' | 'trojan', fetcher?: any, trAddrHeader?: Uint8Array) {
     if (protocol === 'vless') {
         // VLESS UDP DNS: TCP socket to 8.8.4.4:53 with caching (cfnew style)
         let isVLHeaderSent = false;
@@ -1529,7 +1533,7 @@ export async function handleUDPOutBound(webSocket: WebSocket, VLResponseHeader: 
                     // 无地址头形态：[payloadLen][CRLF][payload]
                     if (!currentRequestHeader || data.length < base + 4
                         || data[base + 2] !== 0x0d || data[base + 3] !== 0x0a) {
-                        log('Trojan UDP: packet without address header and no valid request header, dropped');
+                        log('Trojan UDP: packet without address header and no valid request header, dropped', '', 'warning');
                         return;
                     }
                     addrHeader = currentRequestHeader;
