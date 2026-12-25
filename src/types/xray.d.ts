@@ -270,56 +270,45 @@ export interface FreedomSettings {
 }
 
 export interface HttpSocksSettings {
-    servers: [{
-        address: string;
-        port: number;
-        // 无认证的 socks/http 代理不写 users（xray 视为匿名），故可选
-        users?: [{
-            user: string;
-            pass: string;
-        }];
-    }];
+    address: string;
+    port: number;
+    // 无认证的 socks/http 代理不写 user/pass（xray 视为匿名），故可选
+    user?: string;
+    pass?: string;
 }
 
 export interface ShadowsocksSettings {
-    servers: [{
-        address: string;
-        port: number;
-        method: string;
-        password: string;
-    }];
+    address: string;
+    port: number;
+    method: string;
+    password: string;
 }
 
 export interface VlessSettings {
-    vnext: [{
-        address: string;
-        port: number;
-        users: [{
-            id: string;
-            flow?: "xtls-rprx-vision";
-            encryption: "none";
-        }];
-    }]
+    address: string;
+    port: number;
+    id: string;
+    flow?: "xtls-rprx-vision";
+    encryption: "none";
 }
 
 export interface VmessSettings {
-    vnext: [{
-        address: string;
-        port: number;
-        users: [{
-            id: string;
-            security: "auto";
-        }];
-    }];
+    address: string;
+    port: number;
+    id: string;
+    security: "auto";
 }
 
 export interface TrojanSettings {
-    servers: [{
-        address: string;
-        port: number;
-        password: string;
-    }];
+    address: string;
+    port: number;
+    password: string;
 }
+
+/*
+ * Xray 26.12 起上述出站均改为扁平 settings（address/port/... 直接在 settings 下）；
+ * 旧的 vnext[] / servers[] 会触发 removed feature 错误，不要恢复嵌套结构。
+ */
 
 export interface WireguardSettings {
     address: string[];

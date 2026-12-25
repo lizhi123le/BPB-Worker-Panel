@@ -158,24 +158,16 @@ export function buildWebsocketOutbound(
     };
 
     if (protocol === _VL_) return buildOutbound<VlessSettings>(protocol, tag, false, {
-        vnext: [{
-            address,
-            port,
-            users: [
-                {
-                    id: userID,
-                    encryption: "none"
-                }
-            ]
-        }]
+        address,
+        port,
+        id: userID,
+        encryption: "none"
     }, streamSettings);
 
     return buildOutbound<TrojanSettings>(protocol, tag, false, {
-        servers: [{
-            address,
-            port,
-            password: TrPass
-        }]
+        address,
+        port,
+        password: TrPass
     }, streamSettings);
 }
 
@@ -187,8 +179,8 @@ export function buildWebsocketOutbound(
  *
  * 与 buildWebsocketOutbound 的差异：
  * - 没有 early-data：`ed` 是 WebSocket 协议头的语义，XHTTP 下无意义，故不抽 usedEds；
- *   `xhttpSettings.path` 必须保持纯路径，不能拼 `?ed=`（部分 Xray 系客户端不会拆分 query，
- *   带上后节点连不上，线上回归）；raw URI 的 path 仍按约定带 `?ed=`；
+ *   `xhttpSettings.path` 末尾的 `?ed=<阈值>` 只是与 WS / raw URI 同形的路径约定
+ *   （Xray 会把 path 拆成路径 + query，不影响连通性）；
  * - 没有 finalmask：TLS 分片只作用于「客户端到目标的 TLS 握手」，XHTTP 走的是 HTTP 层，
  *   两者叠加没有意义，分片订阅也不会生成 XHTTP 节点；
  * - 路径与填充参数来自 @cores/xp，与 raw URI 共用同一份约定。
@@ -225,16 +217,10 @@ export function buildXpOutbound(
     };
 
     return buildOutbound<VlessSettings>(_VL_, tag, false, {
-        vnext: [{
-            address,
-            port,
-            users: [
-                {
-                    id: userID,
-                    encryption: "none"
-                }
-            ]
-        }]
+        address,
+        port,
+        id: userID,
+        encryption: "none"
     }, streamSettings);
 }
 
@@ -328,13 +314,9 @@ export function buildCleanProxyOutbound(proxy: CleanProxyEntry, tag: string): Ou
         tag,
         true,
         {
-            servers: [{
-                address: proxy.server,
-                port: proxy.port,
-                ...(hasCredentials ? {
-                    users: [{ user: proxy.username ?? '', pass: proxy.password ?? '' }]
-                } : {})
-            }]
+            address: proxy.server,
+            port: proxy.port,
+            ...(hasCredentials ? { user: proxy.username ?? '', pass: proxy.password ?? '' } : {})
         },
         streamSettings
     );
@@ -371,58 +353,41 @@ export function buildChainOutbound(earlyData: number): Outbound | undefined {
         case 'http':
         case 'socks':
             return buildOutbound<HttpSocksSettings>(protocol, "chain", enableMux, {
-                servers: [{
-                    address,
-                    port,
-                    users: [{
-                        user,
-                        pass
-                    }]
-                }]
+                address,
+                port,
+                ...(user || pass ? { user: user ?? '', pass: pass ?? '' } : {})
             }, streamSettings);
 
         case _SS_:
             return buildOutbound<ShadowsocksSettings>(protocol, "chain", enableMux, {
-                servers: [{
-                    address,
-                    port,
-                    method,
-                    password
-                }]
+                address,
+                port,
+                method,
+                password
             }, streamSettings);
 
         case _VL_:
             return buildOutbound<VlessSettings>(protocol, "chain", enableMux, {
-                vnext: [{
-                    address,
-                    port,
-                    users: [{
-                        id: uuid,
-                        flow: flow,
-                        encryption: "none"
-                    }]
-                }]
+                address,
+                port,
+                id: uuid,
+                encryption: "none",
+                ...(flow ? { flow } : {})
             }, streamSettings);
 
         case _VM_:
             return buildOutbound<VmessSettings>(protocol, "chain", enableMux, {
-                vnext: [{
-                    address,
-                    port,
-                    users: [{
-                        id: uuid,
-                        security: "auto"
-                    }]
-                }]
+                address,
+                port,
+                id: uuid,
+                security: "auto"
             }, streamSettings);
 
         case _TR_:
             return buildOutbound<TrojanSettings>(protocol, "chain", enableMux, {
-                servers: [{
-                    address,
-                    port,
-                    password
-                }]
+                address,
+                port,
+                password
             }, streamSettings);
 
         default:

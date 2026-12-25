@@ -1016,7 +1016,7 @@ export interface XpNodePlan {
     port: number;
     /** 节点名（`<基准名> XHTTP`，基准名优先复用同地址 VLESS 节点的备注） */
     tag: string;
-    /** 与 WS 节点共用 usedPaths 抽出的伪装路径（纯路径，不含 query；各 JSON 订阅原样下发） */
+    /** 与 WS 节点共用 usedPaths 抽出的伪装路径（纯路径，不含 query；Xray 端按需再拼 `?ed=`） */
     path: string;
 }
 
@@ -1038,8 +1038,8 @@ export interface XpNodePlan {
  *                  以回调形式传入而非在 @utils 内实现：`buildXpNodePath` 住在 `@cores/xp`，
  *                  而 xp.ts 已 import @utils —— 反向依赖会形成循环。回调按**枚举顺序**逐条调用，
  *                  因此 usedPaths 的消耗顺序与逐端手写循环时完全一致。
- *                  本函数不抽 early-data：Xray JSON `xhttpSettings.path` 与 Clash `xhttp-opts.path`
- *                  都必须是纯路径，不能拼 `?ed=`（否则对应客户端连不上，线上回归）。
+ *                  本函数不抽 early-data：是否在路径末尾拼 `?ed=` 由各端自行决定
+ *                  （Xray JSON 允许 path 带 query；mihomo 的 `xhttp-opts.path` 必须保持纯路径）。
  */
 export function enumerateXpNodes(options: {
     items: ConfigItem[];

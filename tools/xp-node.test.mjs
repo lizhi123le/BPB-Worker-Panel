@@ -142,13 +142,17 @@ function summarizeXrayConfigs(configs) {
         for (const outbound of config.outbounds || []) {
             const ss = outbound.streamSettings;
             if (!ss || !ss.network) continue;
+            const settings = outbound.settings || {};
+            const legacyNested = Object.prototype.hasOwnProperty.call(settings, 'vnext')
+                || Object.prototype.hasOwnProperty.call(settings, 'servers');
             rows.push({
                 configRemark: config.remarks || '',
                 isBalancer,
                 tag: outbound.tag || '',
                 protocol: outbound.protocol || '',
-                address: outbound.settings?.vnext?.[0]?.address || '',
-                port: outbound.settings?.vnext?.[0]?.port ?? null,
+                address: settings.address || '',
+                port: settings.port ?? null,
+                legacyNested,
                 network: ss.network,
                 security: ss.security || '',
                 serverName: ss.tlsSettings?.serverName || '',
@@ -441,8 +445,7 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
     const jsonX = json.rows.filter((row) => row.network === 'xhttp');
     const jsonWs = json.rows.filter((row) => row.network === 'ws');
     const jsonXKinds = new Set(jsonX.map((row) => `${row.address}:${row.port}`));
-    // 只比较 VLESS 的 WS 出站：XHTTP 只承载 VLESS，而 Trojan 出站的地址在 settings.servers[0]
-    // （不是 vnext），混进来会得到空地址/空端口，把种类集合凭空撑大。
+    // 只比较 VLESS 的 WS 出站：XHTTP 只承载 VLESS，Trojan 混进来会把种类集合撑大。
     const jsonWsVless = jsonWs.filter((row) => !row.isBalancer && row.protocol === 'vless');
     const jsonWsKinds = new Set(jsonWsVless.map((row) => `${row.address}:${row.port}`));
     const wsJsonByKey = new Map();
@@ -450,13 +453,22 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
 
     check('Xray JSON：出现 network=xhttp 的 outbound', jsonX.length > 0, `xhttp=${jsonX.length}`);
     check('Xray JSON：WS 出站仍存在（回归钉）', jsonWs.length > 0, `ws=${jsonWs.length}`);
+    check('Xray JSON：出站 settings 为扁平结构（不出现已移除的 vnext / servers 嵌套）',
+        json.rows.length > 0 && json.rows.every((row) => !row.legacyNested),
+        JSON.stringify(json.rows.filter((row) => row.legacyNested).map((row) => ({ tag: row.tag, protocol: row.protocol }))));
+    check('Xray JSON：VLESS / Trojan 出站均为顶层 address/port（Xray 26.12+ 要求）',
+        json.rows.length > 0 &&
+            json.rows.filter((row) => row.protocol === 'vless' || row.protocol === 'trojan')
+                .every((row) => row.address && row.port !== null),
+        JSON.stringify(json.rows.filter((row) => row.protocol === 'vless' || row.protocol === 'trojan')
+            .map((row) => ({ tag: row.tag, protocol: row.protocol, address: row.address, port: row.port }))));
     check('Xray JSON：XHTTP outbound 是 VLESS 且带 xhttpSettings 的 path/mode/host/extra',
         jsonX.length > 0 && jsonX.every((row) => row.protocol === 'vless' && row.path && row.mode === 'stream-one' && row.host && row.extra),
         JSON.stringify(jsonX.map((r) => ({ p: r.protocol, path: r.path, mode: r.mode, host: r.host, extra: !!r.extra }))));
-    check('Xray JSON：xhttpSettings.path 必须是纯随机路径（不带 ?ed= / query，避免客户端连不上）',
+    check('Xray JSON：xhttpSettings.path 末尾带 ?ed=（与 raw URI 同形，ed 在 2048..2560 且两两不同）',
         jsonX.length > 0 && jsonX.every((row) =>
-            DICT_PATH_RE.test(row.path) && !row.path.includes('?')) &&
-            new Set(jsonX.map((row) => row.path)).size === jsonX.length,
+            DICT_PATH_RE.test(stripEd(row.path)) && inEdRange(edOf(row.path))) &&
+            new Set(jsonX.map((row) => edOf(row.path))).size === jsonX.length,
         JSON.stringify(jsonX.map((r) => r.path)));
     check('Xray JSON：xhttpSettings.extra 与 raw extra 同源（header/key 由 UUID 派生）',
         jsonX.length > 0 && jsonX.every((row) => row.extra &&

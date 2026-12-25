@@ -397,9 +397,10 @@ export async function getXrCustomConfigs(isFragment: boolean): Promise<Response>
             upstreamServer, upstreamPort, isFragment,
             nextPath: () => buildXpNodePath(randomPath, usedPaths)
         })) {
-            // xhttpSettings.path 必须是纯路径：不拼 `?ed=`（部分 Xray 系客户端/内核不会拆分 query，
-            // 带上后节点直接不通，线上回归）。XHTTP 不需要 early-data，也不该占用 usedEds。
-            const outbound = buildXpOutbound("proxy", plan.host, plan.port, plan.path);
+            // Xray 会把 `xhttpSettings.path` 按第一个 `?` 拆成路径 + query，因此末尾可带 `?ed=`
+            // 与 raw URI 的 XHTTP 节点同形；ed 与 WS 共用 usedEds 池无放回抽取，跨传输不重复。
+            const ed = pickEarlyData(usedEds);
+            const outbound = buildXpOutbound("proxy", plan.host, plan.port, `${plan.path}?ed=${ed}`);
             configs.push(await buildConfig(plan.tag, [outbound], false, false, false, false, false, [plan.host]));
         }
     }
