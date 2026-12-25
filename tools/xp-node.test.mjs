@@ -453,10 +453,10 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
     check('Xray JSON：XHTTP outbound 是 VLESS 且带 xhttpSettings 的 path/mode/host/extra',
         jsonX.length > 0 && jsonX.every((row) => row.protocol === 'vless' && row.path && row.mode === 'stream-one' && row.host && row.extra),
         JSON.stringify(jsonX.map((r) => ({ p: r.protocol, path: r.path, mode: r.mode, host: r.host, extra: !!r.extra }))));
-    check('Xray JSON：XHTTP 的 xhttpSettings.path 末尾带 ?ed=（与 raw URI 同形，ed 在 2048..2560）',
+    check('Xray JSON：xhttpSettings.path 必须是纯随机路径（不带 ?ed= / query，避免客户端连不上）',
         jsonX.length > 0 && jsonX.every((row) =>
-            DICT_PATH_RE.test(stripEd(row.path)) && inEdRange(edOf(row.path))) &&
-            new Set(jsonX.map((row) => edOf(row.path))).size === jsonX.length,
+            DICT_PATH_RE.test(row.path) && !row.path.includes('?')) &&
+            new Set(jsonX.map((row) => row.path)).size === jsonX.length,
         JSON.stringify(jsonX.map((r) => r.path)));
     check('Xray JSON：xhttpSettings.extra 与 raw extra 同源（header/key 由 UUID 派生）',
         jsonX.length > 0 && jsonX.every((row) => row.extra &&
@@ -496,10 +496,10 @@ check('旧 KV 字段名迁移：节点数与新键开启时逐字一致',
         cOnX.length > 0 && cOnX.every((p) => p.type === 'vless' && p.xpOpts &&
             p.xpOpts.path && p.xpOpts.host && p.xpOpts.mode === 'stream-one'),
         JSON.stringify(cOnX.map((p) => ({ type: p.type, opts: p.xpOpts }))));
-    check('Clash：xhttp-opts.path 末尾带 ?ed=（与 raw URI 同形，ed 在 2048..2560 且两两不同）',
+    check('Clash：xhttp-opts.path 必须是纯随机路径（不带 ?ed= / query，避免 mihomo 连不上）',
         cOnX.length > 0 &&
-            cOnX.every((p) => DICT_PATH_RE.test(stripEd(p.xpOpts.path)) && inEdRange(edOf(p.xpOpts.path))) &&
-            new Set(cOnX.map((p) => edOf(p.xpOpts.path))).size === cOnX.length,
+            cOnX.every((p) => DICT_PATH_RE.test(p.xpOpts.path) && !p.xpOpts.path.includes('?')) &&
+            new Set(cOnX.map((p) => p.xpOpts.path)).size === cOnX.length,
         JSON.stringify(cOnX.map((p) => p.xpOpts.path)));
     check('Clash：xhttp-opts 的 x-padding-* 与 UUID 派生一致（与 raw/xray 同源）',
         cOnX.length > 0 && cOnX.every((p) => p.xpOpts &&

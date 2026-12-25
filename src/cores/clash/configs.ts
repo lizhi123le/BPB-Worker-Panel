@@ -180,12 +180,11 @@ export async function getClNormalConfig(): Promise<Response> {
         for (const plan of enumerateXpNodes({
             items, entryPortMap, ports, vlRemarks,
             upstreamServer, upstreamPort, isFragment: false,
-            nextPath: () => buildXpNodePath(randomPath, usedPaths),
-            // 与 WS 共用 usedEds：同一次生成内 ed 两两不同
-            nextEd: () => pickEarlyData(usedEds)
+            nextPath: () => buildXpNodePath(randomPath, usedPaths)
         })) {
-            // 路径末尾带 `?ed=`，与 raw URI 的 XHTTP 节点同形；mihomo 的 xhttp 客户端会把它拆成 query
-            outbounds.push(buildXpOutbound(plan.tag, plan.host, plan.port, `${plan.path}?ed=${plan.ed}`));
+            // 路径必须是纯路径，**不能**拼 `?ed=`：mihomo 的 xhttp 客户端不会替 path 拆分 query，
+            // 带上后请求落到带 query 的路径上、节点直接不通（线上回归）。XHTTP 不抽 ed（见 @utils#enumerateXpNodes）。
+            outbounds.push(buildXpOutbound(plan.tag, plan.host, plan.port, plan.path));
             xpTags.push(plan.tag);
             selectorTags.push(plan.tag);
         }

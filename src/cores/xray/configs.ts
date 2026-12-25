@@ -388,19 +388,18 @@ export async function getXrCustomConfigs(isFragment: boolean): Promise<Response>
     //   既有 WS 节点组的采样与切换行为发生变化，保守起见只作为并列的独立节点提供；
     // - 分片订阅（isFragment=true）不生成：TLS 分片作用于客户端到目标的 TLS 握手，
     //   与 XHTTP 这一 HTTP 层传输无关，分片订阅里出现 XHTTP 节点没有意义；
-    // - sing-box / mihomo 本轮不生成：sing-box 原生不支持 xhttp，mihomo 支持但版本门槛高，
-    //   贸然下发只会给用户一份「导入后不可用」的配置。
+    // - sing-box 不生成：内核没有原生 xhttp transport；mihomo（≥ v1.19.22）由 Clash 端单独生成，
+    //   不走本文件。
     // R-08：枚举逻辑统一走 @utils#enumerateXpNodes，本端只负责渲染成 Config。
     if (xpConfigs === true && !isFragment) {
         for (const plan of enumerateXpNodes({
             items, entryPortMap, ports: totalPorts, vlRemarks,
             upstreamServer, upstreamPort, isFragment,
-            nextPath: () => buildXpNodePath(randomPath, usedPaths),
-            // 与 WS 共用 usedEds：同一次生成内 ed 两两不同
-            nextEd: () => pickEarlyData(usedEds)
+            nextPath: () => buildXpNodePath(randomPath, usedPaths)
         })) {
-            // 路径末尾带 `?ed=`，与 raw URI 的 XHTTP 节点同形（路径 + query 是该传输的合法形态）
-            const outbound = buildXpOutbound("proxy", plan.host, plan.port, `${plan.path}?ed=${plan.ed}`);
+            // xhttpSettings.path 必须是纯路径：不拼 `?ed=`（部分 Xray 系客户端/内核不会拆分 query，
+            // 带上后节点直接不通，线上回归）。XHTTP 不需要 early-data，也不该占用 usedEds。
+            const outbound = buildXpOutbound("proxy", plan.host, plan.port, plan.path);
             configs.push(await buildConfig(plan.tag, [outbound], false, false, false, false, false, [plan.host]));
         }
     }

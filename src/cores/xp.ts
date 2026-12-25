@@ -23,9 +23,9 @@ export const XP_MODE = 'stream-one';
  *   并且不把 UUID 片段暴露在 URL 里 —— 参考实现用的是 `/${uuid.slice(0, 8)}`，
  *   那会把 8 个 UUID 字符写进可被旁观者收集的请求路径，本实现刻意不这么做，
  *   服务端白名单两种都放行，功能上无差别。
- * - 返回值是**纯路径**，调用方按 `path?ed=<阈值>` 拼装：`?` 后的 query 是该传输的合法形态
- *   （Xray / mihomo 都会把 path 拆成路径 + query），服务端只按路径段判白名单，故不影响连通性。
- *   raw URI / Xray JSON / mihomo 三份输出都带 `?ed=`，sing-box 例外（见其 configs.ts 注释）。
+ * - 返回值是**纯路径**。仅 raw URI 的 `path` 参数会拼 `?ed=<阈值>`（与其它 raw 协议同形）；
+ *   Xray JSON 的 `xhttpSettings.path` 与 mihomo 的 `xhttp-opts.path` 都必须保持纯路径
+ *   （拼 `?ed=` 会让对应客户端连不上，线上回归）；sing-box 不生成 XHTTP 节点（见其 configs.ts 注释）。
  *
  * @param randomPath 面板「节点随机路径」开关（settings.randomPath）的当前值
  * @param usedPaths  同一次生成中的已占用路径集合，与 WS 节点共享；开启随机路径时才写入

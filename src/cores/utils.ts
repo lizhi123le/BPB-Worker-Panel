@@ -1016,10 +1016,8 @@ export interface XpNodePlan {
     port: number;
     /** 节点名（`<基准名> XHTTP`，基准名优先复用同地址 VLESS 节点的备注） */
     tag: string;
-    /** 与 WS 节点共用 usedPaths 抽出的伪装路径（纯路径，不含 query） */
+    /** 与 WS 节点共用 usedPaths 抽出的伪装路径（纯路径，不含 query；各 JSON 订阅原样下发） */
     path: string;
-    /** 与 path 同一轮抽出的 early-data 阈值；Xray JSON / Clash 会把它拼到 path 末尾的 `?ed=` */
-    ed: number;
 }
 
 /**
@@ -1040,9 +1038,8 @@ export interface XpNodePlan {
  *                  以回调形式传入而非在 @utils 内实现：`buildXpNodePath` 住在 `@cores/xp`，
  *                  而 xp.ts 已 import @utils —— 反向依赖会形成循环。回调按**枚举顺序**逐条调用，
  *                  因此 usedPaths 的消耗顺序与逐端手写循环时完全一致。
- * @param nextEd    early-data 生成器（各端传 `() => pickEarlyData(usedEds)`）。
- *                  与 WS 节点共用 usedEds：同一次生成内任意两个节点的 ed 两两不同。
- *                  收在这里而不是各端循环里，是为了让两端的消耗顺序与 raw URI 侧一致。
+ *                  本函数不抽 early-data：Xray JSON `xhttpSettings.path` 与 Clash `xhttp-opts.path`
+ *                  都必须是纯路径，不能拼 `?ed=`（否则对应客户端连不上，线上回归）。
  */
 export function enumerateXpNodes(options: {
     items: ConfigItem[];
@@ -1053,11 +1050,10 @@ export function enumerateXpNodes(options: {
     upstreamPort?: number;
     isFragment: boolean;
     nextPath: () => string;
-    nextEd: () => number;
 }): XpNodePlan[] {
     const {
         items, entryPortMap, ports, vlRemarks,
-        upstreamServer, upstreamPort, isFragment, nextPath, nextEd
+        upstreamServer, upstreamPort, isFragment, nextPath
     } = options;
 
     const plans: XpNodePlan[] = [];
@@ -1081,9 +1077,7 @@ export function enumerateXpNodes(options: {
                 port,
                 tag: `${baseRemark} XHTTP`,
                 // 与 WS 节点共用 usedPaths：同一次生成内两种传输的路径互不相同
-                path: nextPath(),
-                // 与 WS 节点共用 usedEds：同一次生成内任意两个节点的 ed 两两不同
-                ed: nextEd()
+                path: nextPath()
             });
         }
     }

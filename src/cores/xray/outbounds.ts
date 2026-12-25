@@ -186,9 +186,9 @@ export function buildWebsocketOutbound(
  * （与参考实现 cfnew 一致），给 Trojan 生成 type=xhttp 的节点只会连不上。
  *
  * 与 buildWebsocketOutbound 的差异：
- * - 没有 maxEarlyData 字段：`ed` 是 WebSocket 协议头的语义，XHTTP 下不生效；路径末尾的
- *   `?ed=<阈值>` 只是与 WS / raw URI 同形的路径约定（query 是该传输的合法形态，不影响连通性，
- *   见 @cores/xp#buildXpNodePath）；
+ * - 没有 early-data：`ed` 是 WebSocket 协议头的语义，XHTTP 下无意义，故不抽 usedEds；
+ *   `xhttpSettings.path` 必须保持纯路径，不能拼 `?ed=`（部分 Xray 系客户端不会拆分 query，
+ *   带上后节点连不上，线上回归）；raw URI 的 path 仍按约定带 `?ed=`；
  * - 没有 finalmask：TLS 分片只作用于「客户端到目标的 TLS 握手」，XHTTP 走的是 HTTP 层，
  *   两者叠加没有意义，分片订阅也不会生成 XHTTP 节点；
  * - 路径与填充参数来自 @cores/xp，与 raw URI 共用同一份约定。
